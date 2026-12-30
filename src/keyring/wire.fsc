@@ -1,0 +1,83 @@
+import lopix.service.bus
+import lopix.service.secret_transfer as tr
+import std.mem
+
+const SERVICE = "org.freedesktop.secrets"
+const ROOT = "/org/freedesktop/secrets"
+const COLLECTION = "/org/freedesktop/secrets/collection/test"
+const DEFAULT = "/org/freedesktop/secrets/aliases/default"
+const ITEM = "/org/freedesktop/secrets/collection/test/1"
+const API = "org.freedesktop.Secret.Service"
+const GROUP = "org.freedesktop.Secret.Collection"
+const ENTRY = "org.freedesktop.Secret.Item"
+const SESSION = "org.freedesktop.Secret.Session"
+const PROPS = "org.freedesktop.DBus.Properties"
+const INVALID = "org.freedesktop.DBus.Error.InvalidArgs"
+const UNSUPPORTED = "org.freedesktop.DBus.Error.NotSupported"
+const NO_SESSION = "org.freedesktop.Secret.Error.NoSession"
+const NO_OBJECT = "org.freedesktop.DBus.Error.UnknownObject"
+const BODY = "oayays"
+
+extern "libsystemd.so.0" fn sd_bus_message_get_path(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_is_method_call(m: *void, iface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_read_array(m: *void, kind: u8, data: **const u8, n: *u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_append_array(m: *void, kind: u8, data: *const u8, n: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_sensitive(m: *void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_method_return(m: *void, r: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_reply_method_error(m: *void, error: *const BusError) -> i32
+extern "libsystemd.so.0" fn sd_bus_send(bus: *void, m: *void, cookie: *u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_request_name(bus: *void, name: *const u8, flags: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_wait(bus: *void, us: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_add_match(bus: *void, slot: **void, rule: *const u8, callback: Handler, data: *void) -> i32
+
+fn copy(dest: []u8, src: *const u8) -> bool {
+    if src == null { return false }
+    let n = str_len(src)
+    if n >= dest.len { return false }
+    mem_copy_bytes(dest.ptr,src,n+1)
+    return true
+}
+fn read(m: *void, kind: u8, value: **const u8) -> bool { return sd_bus_message_read_basic(m,kind,value) > 0 }
+fn get(m: *void, kind: u8, expect: *const u8) -> bool {
+    var value: *const u8
+    return read(m,kind,&value) && str_equal(value,expect)
+}
+fn enter(m: *void, kind: u8, sig: *const u8) -> bool { return sd_bus_message_enter_container(m,kind,sig) > 0 }
+fn leave(m: *void) -> bool { return sd_bus_message_exit_container(m) >= 0 }
+fn put(m: *void, kind: u8, data: *const void) -> bool { return sd_bus_message_append_basic(m,kind,data) >= 0 }
+fn start(m: *void, kind: u8, sig: *const u8) -> bool { return sd_bus_message_open_container(m,kind,sig) >= 0 }
+fn end(m: *void) -> bool { return sd_bus_message_close_container(m) >= 0 }
+fn bytes(m: *void, data: []const u8) -> bool { return sd_bus_message_append_array(m,'y',data.ptr,data.len as u64) >= 0 }
+fn array(m: *void, cap: i64, out: *[]const u8) -> bool {
+    var p: *const u8
+    var count: u64
+    if sd_bus_message_read_array(m,'y',&p,&count) <= 0 || count > cap as u64 { return false }
+    if count == 0 { *out = ""[..] } else { *out = p[0..count as i64] }
+    return true
+}
+// libsecret with GnuTLS can prepend a zero sign byte to the unsigned
+// public value. Keep OpenSSL's input bounded to the protocol group size.
+fn public_value(m: *void, out: *[]const u8) -> bool {
+    var data: []const u8
+    if !array(m,tr.WIDTH+1,&data) || data.len == 0 { return false }
+    if data.len > tr.WIDTH {
+        if data[0] != 0 { return false }
+        data = data[1..]
+    }
+    *out = data
+    return true
+}
+fn path(m: *void, value: *const u8) -> bool { return put(m,'o',value) }
+fn paths(m: *void, one: *const u8) -> bool {
+    return start(m,'a',"o") && (one == null || path(m,one)) && end(m)
+}
+fn pair(m: *void, name: *const u8, sig: *const u8) -> bool {
+    return start(m,'e',"sv") && put(m,'s',name) && start(m,'v',sig)
+}
+fn done(m: *void) -> bool { return end(m) && end(m) }
+fn attr(m: *void, key: *const u8, value: *const u8) -> bool {
+    return start(m,'e',"ss") && put(m,'s',key) && put(m,'s',value) && end(m)
+}
+fn method(m: *void, iface: *const u8, name: *const u8, sig: *const u8) -> bool {
+    return sd_bus_message_is_method_call(m,iface,name) > 0 && sd_bus_message_has_signature(m,sig) > 0
+}

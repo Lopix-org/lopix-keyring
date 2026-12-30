@@ -1,0 +1,156 @@
+import std.mem
+import lopix.service.bus as sd
+import keyring.wire as w
+import keyring.sessions as ss
+
+// One test collection, one item. A mismatched create cannot replace it.
+struct Attribute { name: [128]u8, value: [256]u8 }
+struct Attrs { pairs: [16]Attribute, count: i64 }
+struct Item { label: [256]u8, attrs: Attrs, value: ss.Value, present: bool }
+fn erase(i: *Item) {
+    ss.clear(&i.value)
+    i.present = false
+    i.attrs = Attrs {}
+    i.label[0] = 0
+}
+fn index(a: *const Attrs, key: *const u8) -> i64 {
+    for n in 0..a.count { if str_equal(&a.pairs[n].name[0],key) { return n } }
+    return -1
+}
+fn matches(a: *const Attrs, required: *const Attrs) -> bool {
+    for n in 0..required.count {
+        let pair = &required.pairs[n]
+        let j = index(a,&pair.name[0])
+        if j < 0 || !str_equal(&a.pairs[j].value[0],&pair.value[0]) { return false }
+    }
+    return true
+}
+fn read_attrs(m: *void, a: *Attrs) -> bool {
+    if !w.enter(m,'a',"{ss}") { return false }
+    loop {
+        let rc = sd.sd_bus_message_enter_container(m,'e',"ss")
+        if rc == 0 { return w.leave(m) }
+        if rc < 0 || a.count == a.pairs[..].len { return false }
+        var name: *const u8
+        var value: *const u8
+        let pair = &a.pairs[a.count]
+        if !w.read(m,'s',&name) || !w.read(m,'s',&value) || !w.leave(m) ||
+           index(a,name) >= 0 || !w.copy(pair.name[..],name) || !w.copy(pair.value[..],value) { return false }
+        a.count += 1
+    }
+}
+fn properties(m: *void, item: *Item) -> bool {
+    if !w.enter(m,'a',"{sv}") { return false }
+    var label: bool
+    var attributes: bool
+    loop {
+        let rc = sd.sd_bus_message_enter_container(m,'e',"sv")
+        if rc == 0 { return label && attributes && w.leave(m) }
+        var name: *const u8
+        if rc < 0 || !w.read(m,'s',&name) { return false }
+        if !label && str_equal(name,"org.freedesktop.Secret.Item.Label") {
+            var text: *const u8
+            if !w.enter(m,'v',"s") || !w.read(m,'s',&text) || !w.copy(item.label[..],text) { return false }
+            label = true
+        } else if !attributes && str_equal(name,"org.freedesktop.Secret.Item.Attributes") {
+            if !w.enter(m,'v',"a{ss}") || !read_attrs(m,&item.attrs) { return false }
+            attributes = true
+        } else { return false }
+        if !w.leave(m) || !w.leave(m) { return false }
+    }
+}
+fn create(p: *ss.Pool, i: *Item, m: *void, r: *void) -> *const u8 {
+    var next: Item
+    defer erase(&next)
+    if !properties(m,&next) { return w.INVALID }
+    let error = ss.unpack(p,m,&next.value)
+    if error != null { return error }
+    var replace: i32
+    if sd.sd_bus_message_read_basic(m,'b',&replace) <= 0 { return w.INVALID }
+    if i.present && (replace == 0 || i.attrs.count != next.attrs.count || !matches(&i.attrs,&next.attrs)) {
+        return "org.freedesktop.DBus.Error.LimitsExceeded"
+    }
+    if !w.path(r,w.ITEM) || !w.path(r,"/") { return w.INVALID }
+    erase(i)
+    *i = next
+    i.present = true
+    return null
+}
+fn attribute_map(r: *void, a: *const Attrs) -> bool {
+    if !w.start(r,'a',"{ss}") { return false }
+    for n in 0..a.count {
+        if !w.attr(r,&a.pairs[n].name[0],&a.pairs[n].value[0]) { return false }
+    }
+    return w.end(r)
+}
+fn prop(r: *void, iface: *const u8, name: *const u8, all: bool, item: *const Item) -> bool {
+    let root = str_equal(iface,w.API)
+    let group = str_equal(iface,w.GROUP)
+    var sig: *const u8 = "s"
+    if str_equal(name,"Collections") || str_equal(name,"Items") { sig = "ao" }
+    else if str_equal(name,"Attributes") { sig = "a{ss}" }
+    else if str_equal(name,"Locked") { sig = "b" }
+    else if str_equal(name,"Created") || str_equal(name,"Modified") { sig = "t" }
+    if all && (!w.start(r,'e',"sv") || !w.put(r,'s',name)) { return false }
+    if !w.start(r,'v',sig) { return false }
+    let zero = 0u64
+    var ok: bool
+    if root { ok = str_equal(name,"Collections") && w.paths(r,w.COLLECTION) }
+    else if str_equal(name,"Items") && group {
+        var path: *const u8
+        if item.present { path = w.ITEM }
+        ok = w.paths(r,path)
+    } else if str_equal(name,"Attributes") && !group { ok = attribute_map(r,&item.attrs) }
+    else if str_equal(name,"Label") {
+        var label: *const u8 = "Lopix test"
+        if !group { label = &item.label[0] }
+        ok = w.put(r,'s',label)
+    } else if str_equal(sig,"b") { ok = w.put(r,'b',&zero) }
+    else if str_equal(sig,"t") { ok = w.put(r,'t',&zero) }
+    return ok && w.end(r) && (!all || w.end(r))
+}
+fn get_properties(m: *void, r: *void, iface: *const u8, item: *const Item) -> bool {
+    if w.method(m,w.PROPS,"Get","ss") {
+        var name: *const u8
+        return w.get(m,'s',iface) && w.read(m,'s',&name) && prop(r,iface,name,false,item)
+    }
+    if !w.method(m,w.PROPS,"GetAll","s") || !w.get(m,'s',iface) || !w.start(r,'a',"{sv}") { return false }
+    if str_equal(iface,w.API) { return prop(r,iface,"Collections",true,item) && w.end(r) }
+    var extra: *const u8 = "Attributes"
+    if str_equal(iface,w.GROUP) { extra = "Items" }
+    for name in [extra,"Label","Locked","Created","Modified"] {
+        if !prop(r,iface,name,true,item) { return false }
+    }
+    return w.end(r)
+}
+fn search(m: *void, r: *void, i: *const Item, root: bool) -> bool {
+    var a: Attrs
+    if !read_attrs(m,&a) { return false }
+    var found: *const u8
+    if i.present && matches(&i.attrs,&a) { found = w.ITEM }
+    return w.paths(r,found) && (!root || w.paths(r,null))
+}
+fn values(p: *ss.Pool, i: *const Item, m: *void, r: *void, many: bool) -> *const u8 {
+    var found: bool
+    if many {
+        if !w.enter(m,'a',"o") { return w.INVALID }
+        loop {
+            var path: *const u8
+            let rc = sd.sd_bus_message_read_basic(m,'o',&path)
+            if rc < 0 { return w.INVALID }
+            if rc == 0 { break }
+            if str_equal(path,w.ITEM) && i.present { found = true }
+        }
+        if !w.leave(m) { return w.INVALID }
+    }
+    var session: *const u8
+    if !w.read(m,'o',&session) { return w.INVALID }
+    let s = ss.find(p,m,session)
+    if s == null { return w.NO_SESSION }
+    if many {
+        if !w.start(r,'a',"{o(oayays)}") { return w.INVALID }
+        if found && (!w.start(r,'e',"o(oayays)") || !w.path(r,w.ITEM) || !ss.pack(s,r,&i.value) || !w.end(r)) { return w.INVALID }
+        if !w.end(r) { return w.INVALID }
+    } else if !ss.pack(s,r,&i.value) { return w.INVALID }
+    return null
+}

@@ -1,0 +1,23 @@
+// ABI fixture only. Deliberately refuses every authentication and never
+// inspects any authentication token. The counters are part of the test.
+struct Calls { auth: i32, opened: i32, closed: i32 }
+var seen: Calls
+@export
+fn probe_calls() -> *const Calls { return &seen }
+@export
+fn pam_sm_authenticate(handle: *void, flags: i32, argc: i32, argv: **const u8) -> i32 {
+    seen.auth += 1
+    return 7 // PAM_AUTH_ERR
+}
+@export
+fn pam_sm_setcred(handle: *void, flags: i32, argc: i32, argv: **const u8) -> i32 { return 25 }
+@export
+fn pam_sm_open_session(handle: *void, flags: i32, argc: i32, argv: **const u8) -> i32 {
+    seen.opened += 1
+    return 14 // PAM_SESSION_ERR
+}
+@export
+fn pam_sm_close_session(handle: *void, flags: i32, argc: i32, argv: **const u8) -> i32 {
+    seen.closed += 1
+    return 14
+}

@@ -1,0 +1,103 @@
+// In-memory compatibility service. Intentionally usable only in our test sandbox.
+import keyring.wire as w
+import keyring.collection as col
+import keyring.sessions as ss
+import lopix.service.bus
+import std.io
+import std.env
+import std.mem
+import std.fs
+
+const DRIVER = "org.lopix.KeyringFixture"
+var pool: ss.Pool
+var item: col.Item
+var finished: bool
+
+fn lost(m: *void, data: *void, e: *void) -> i32 {
+    var name: *const u8
+    var old: *const u8
+    if w.read(m,'s',&name) && name[0] == ':' && w.read(m,'s',&old) &&
+       str_equal(name,old) && w.get(m,'s',"") { ss.drop(&pool,name) }
+    return 0
+}
+fn serve(m: *void, r: *void) -> *const u8 {
+    let path = w.sd_bus_message_get_path(m)
+    var iface: *const u8
+    if str_equal(path,w.ROOT) {
+        iface = w.API
+        if w.method(m,iface,"OpenSession","sv") { return ss.negotiate(&pool,m,r) }
+        if w.method(m,iface,"GetSecrets","aoo") { return col.values(&pool,&item,m,r,true) }
+        if w.method(m,iface,"ReadAlias","s") {
+            var alias: *const u8
+            if !w.read(m,'s',&alias) { return w.INVALID }
+            var target: *const u8 = "/"
+            if str_equal(alias,"default") { target = w.COLLECTION }
+            if w.path(r,target) { return null }
+        }
+        if w.method(m,DRIVER,"Stats","") {
+            if w.put(r,'x',&pool.encrypted_count) && w.put(r,'x',&pool.plain_count) { return null }
+        }
+        if w.method(m,DRIVER,"Stop","") { finished = true; return null }
+    } else if str_equal(path,w.COLLECTION) || str_equal(path,w.DEFAULT) {
+        iface = w.GROUP
+        if w.method(m,iface,"CreateItem","a{sv}(oayays)b") { return col.create(&pool,&item,m,r) }
+    } else if str_equal(path,w.ITEM) && item.present {
+        iface = w.ENTRY
+        if w.method(m,iface,"GetSecret","o") { return col.values(&pool,&item,m,r,false) }
+        if w.method(m,iface,"SetSecret","(oayays)") {
+            var v: ss.Value
+            defer ss.clear(&v)
+            let error = ss.unpack(&pool,m,&v)
+            if error == null { ss.clear(&item.value); item.value = v }
+            return error
+        }
+        if w.method(m,iface,"Delete","") && w.path(r,"/") { col.erase(&item); return null }
+    } else if w.method(m,w.SESSION,"Close","") {
+        let slot = ss.find(&pool,m,path)
+        if slot == null { return w.NO_SESSION }
+        ss.release(slot)
+        return null
+    } else { return w.NO_OBJECT }
+    if !str_equal(iface,w.ENTRY) && w.method(m,iface,"SearchItems","a{ss}") && col.search(m,r,&item,str_equal(iface,w.API)) { return null }
+    if col.get_properties(m,r,iface,&item) { return null }
+    return w.UNSUPPORTED
+}
+fn handle(m: *void) -> bool {
+    if w.sd_bus_message_is_method_call(m,null,null) <= 0 { return true }
+    var r: *void
+    if w.sd_bus_message_sensitive(m)<0 || w.sd_bus_message_new_method_return(m,&r)<0 { return false }
+    defer sd_bus_message_unref(r)
+    if w.sd_bus_message_sensitive(r)<0 { return false }
+    let name = serve(m,r)
+    if name == null { return w.sd_bus_send(null,r,null) >= 0 }
+    let err = BusError { name:name,message:"Request declined by test service" }
+    return w.sd_bus_reply_method_error(m,&err) >= 0
+}
+extern "libsystemd.so.0" fn sd_bus_flush(bus: *void) -> i32
+extern "libc.so.6" fn getuid() -> u32
+extern "libc.so.6" fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32
+fn main() -> i64 {
+    if !env_has("LOPIX_KEYRING_TEST") || !env_has("DBUS_SESSION_BUS_ADDRESS") ||
+       !fs_exists("/suite/provider") || env_has("DISPLAY") || getuid()==0 || prctl(4,0,0,0,0)!=0 { return 2 }
+    var bus: *void
+    if sd_bus_open_user(&bus) < 0 { return 3 }
+    defer sd_bus_close_unref(bus)
+    defer col.erase(&item)
+    defer ss.drop(&pool,null)
+    if w.sd_bus_add_match(bus,null,"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus'",lost,null)<0 ||
+       w.sd_bus_request_name(bus,w.SERVICE,0) <= 0 { return 4 }
+    if io_write_all(1,"R",1) != 0 { return 5 }
+    while !finished {
+        var m: *void
+        let rc = sd_bus_process(bus,&m)
+        if rc < 0 { return 6 }
+        if rc == 0 {
+            if w.sd_bus_wait(bus,15000000) <= 0 { return 7 }
+        } else if m != null {
+            defer sd_bus_message_unref(m)
+            if !handle(m) { return 8 }
+        }
+    }
+    if sd_bus_flush(bus) < 0 { return 9 }
+    return 0
+}

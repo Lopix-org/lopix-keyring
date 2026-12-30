@@ -1,0 +1,111 @@
+import keyring.wire as w
+import lopix.service.bus as sd
+import lopix.service.secret_transfer as tr
+import lopix.service.secret_crypto as ssl
+import std.mem
+
+const LIMIT = 4096
+const PREFIX = "/org/freedesktop/secrets/session/s"
+struct Slot { owner: [256]u8, path: [96]u8, key: tr.Key, plain: bool }
+struct Pool { slots: [16]Slot, next: u64, encrypted_count: i64, plain_count: i64 }
+struct Value { bytes: [LIMIT]u8, size: i64, kind: [128]u8 }
+fn clear(v: *Value) {
+    ssl.wipe(v.bytes[..])
+    ssl.wipe(v.kind[..])
+    v.size = 0
+}
+fn release(slot: *Slot) {
+    tr.clear(&slot.key)
+    slot.owner[0] = 0
+    slot.path[0] = 0
+    slot.plain = false
+}
+fn drop(p: *Pool, owner: *const u8) {
+    for &slot in p.slots {
+        if owner == null || str_equal(&slot.owner[0],owner) { release(slot) }
+    }
+}
+fn find(p: *Pool, m: *void, path: *const u8) -> *Slot {
+    let owner = sd.sd_bus_message_get_sender(m)
+    if owner == null { return null }
+    for &slot in p.slots {
+        if slot.owner[0] != 0 && str_equal(&slot.owner[0],owner) && str_equal(&slot.path[0],path) { return slot }
+    }
+    return null
+}
+fn assign(p: *Pool, m: *void) -> *Slot {
+    if p.next == ~0u64 { return null }
+    for &slot in p.slots {
+        if slot.owner[0] != 0 { continue }
+        if !w.copy(slot.owner[..],sd.sd_bus_message_get_sender(m)) { return null }
+        p.next += 1
+        let n = str_len(PREFIX)
+        mem_copy_bytes(&slot.path[0],PREFIX,n)
+        for i in 0..16 { slot.path[n+i] = "0123456789abcdef"[(p.next >> ((15-i)*4)) & 15] }
+        slot.path[n+16] = 0
+        return slot
+    }
+    return null
+}
+// Return a D-Bus error name, or null after writing the complete reply.
+fn negotiate(p: *Pool, m: *void, r: *void) -> *const u8 {
+    var alg: *const u8
+    if !w.read(m,'s',&alg) { return w.INVALID }
+    let plain = str_equal(alg,tr.PLAIN)
+    if !plain && !str_equal(alg,tr.ENCRYPTED) { return w.UNSUPPORTED }
+    let slot = assign(p,m)
+    if slot == null { return "org.freedesktop.DBus.Error.LimitsExceeded" }
+    var keep: bool
+    defer { if !keep { release(slot) } }
+    slot.plain = plain
+    if plain {
+        if !w.enter(m,'v',"s") || !w.get(m,'s',"") || !w.leave(m) ||
+           !w.start(r,'v',"s") || !w.put(r,'s',"") { return w.INVALID }
+    } else {
+        var peer: []const u8
+        if !w.enter(m,'v',"ay") || !w.public_value(m,&peer) || !w.leave(m) { return w.INVALID }
+        var x: tr.Exchange
+        if !tr.begin(&x) { return w.UNSUPPORTED }
+        if !tr.finish(&x,peer,&slot.key) || !w.start(r,'v',"ay") || !w.bytes(r,x.public_bytes[..]) { return w.INVALID }
+    }
+    if !w.end(r) || !w.path(r,&slot.path[0]) { return w.INVALID }
+    if plain { p.plain_count += 1 } else { p.encrypted_count += 1 }
+    keep = true
+    return null
+}
+fn unpack(p: *Pool, m: *void, out: *Value) -> *const u8 {
+    var path: *const u8
+    var kind: *const u8
+    var iv: []const u8
+    var body: []const u8
+    if !w.enter(m,'r',w.BODY) || !w.read(m,'o',&path) { return w.INVALID }
+    let slot = find(p,m,path)
+    if slot == null { return w.NO_SESSION }
+    if !w.array(m,tr.BLOCK,&iv) || !w.array(m,LIMIT+tr.BLOCK,&body) ||
+       !w.read(m,'s',&kind) || !w.leave(m) || !w.copy(out.kind[..],kind) { return w.INVALID }
+    if slot.plain {
+        if iv.len != 0 || body.len > LIMIT { return w.INVALID }
+        mem_copy_bytes(&out.bytes[0],body.ptr,body.len)
+        out.size = body.len
+    } else {
+        var buf: [LIMIT+32]u8
+        defer ssl.wipe(buf[..])
+        let n = tr.open(&slot.key,iv,body,buf[..])
+        if n < 0 || n > LIMIT { return w.INVALID }
+        mem_copy_bytes(&out.bytes[0],&buf[0],n)
+        out.size = n
+    }
+    return null
+}
+fn pack(slot: *Slot, r: *void, v: *const Value) -> bool {
+    if !w.start(r,'r',w.BODY) || !w.path(r,&slot.path[0]) { return false }
+    if slot.plain {
+        if !w.bytes(r,""[..]) || !w.bytes(r,v.bytes[..v.size]) { return false }
+    } else {
+        var buf: [LIMIT+16]u8
+        var iv: [16]u8
+        let n = tr.seal(&slot.key,iv[..],v.bytes[..v.size],buf[..])
+        if n < 0 || !w.bytes(r,iv[..]) || !w.bytes(r,buf[..n]) { return false }
+    }
+    return w.put(r,'s',&v.kind[0]) && w.end(r)
+}

@@ -1,0 +1,194 @@
+import keyring.wire as w
+import lopix.service.bus
+import lopix.service.secret_transfer as tr
+import std.process
+import std.env
+import std.io
+import std.mem
+import std.testing
+
+const DRIVER = "org.lopix.KeyringFixture"
+const TOOL = "/usr/bin/secret-tool"
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *BusError, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_error_free(e: *BusError)
+
+fn request(b: *void, path: *const u8, iface: *const u8, name: *const u8) -> *void {
+    var m: *void
+    if sd_bus_message_new_method_call(b,&m,w.SERVICE,path,iface,name) < 0 { return null }
+    if w.sd_bus_message_sensitive(m) < 0 { return sd_bus_message_unref(m) }
+    return m
+}
+fn call(m: *void) -> *void {
+    var r: *void
+    if sd_bus_call(null,m,3000000,null,&r) < 0 { return null }
+    return r
+}
+fn refused(m: *void, expected: *const u8) -> bool {
+    var e: BusError
+    var r: *void
+    let rc = sd_bus_call(null,m,3000000,&e,&r)
+    defer sd_bus_error_free(&e)
+    defer sd_bus_message_unref(r)
+    return rc < 0 && e.name != null && str_equal(e.name,expected)
+}
+fn negotiate(bus: *void, alg: *const u8, dest: []u8, k: *tr.Key) -> bool {
+    let m = request(bus,w.ROOT,w.API,"OpenSession")
+    if m == null { return false }
+    defer sd_bus_message_unref(m)
+    let encrypted = str_equal(alg,tr.ENCRYPTED)
+    var x: tr.Exchange
+    defer tr.cancel(&x)
+    if !w.put(m,'s',alg) { return false }
+    if encrypted {
+        var padded: [tr.WIDTH+1]u8
+        if !tr.begin(&x) || !w.start(m,'v',"ay") { return false }
+        mem_copy_bytes(&padded[1],&x.public_bytes[0],tr.WIDTH)
+        if !w.bytes(m,padded[..]) { return false }
+    } else if !w.start(m,'v',"s") || !w.put(m,'s',"") { return false }
+    if !w.end(m) { return false }
+    if !encrypted && !str_equal(alg,tr.PLAIN) { return refused(m,w.UNSUPPORTED) }
+    let r = call(m)
+    if r == null { return false }
+    defer sd_bus_message_unref(r)
+    if encrypted {
+        var peer: []const u8
+        if !w.enter(r,'v',"ay") || !w.public_value(r,&peer) || !tr.finish(&x,peer,k) { return false }
+    } else if !w.enter(r,'v',"s") || !w.get(r,'s',"") { return false }
+    var path: *const u8
+    return w.leave(r) && w.read(r,'o',&path) && w.copy(dest,path)
+}
+fn get(bus: *void, path: *const u8, k: *const tr.Key, expected: []const u8, reject: bool) -> bool {
+    let m = request(bus,w.ITEM,w.ENTRY,"GetSecret")
+    if m == null { return false }
+    defer sd_bus_message_unref(m)
+    if !w.path(m,path) { return false }
+    if reject { return refused(m,w.NO_SESSION) }
+    let r = call(m)
+    if r == null { return false }
+    defer sd_bus_message_unref(r)
+    var iv: []const u8
+    var data: []const u8
+    var mime: *const u8
+    if !w.enter(r,'r',w.BODY) || !w.get(r,'o',path) ||
+       !w.array(r,16,&iv) || !w.array(r,96,&data) || !w.read(r,'s',&mime) || !w.leave(r) { return false }
+    if !k.ready { return iv.len == 0 && data.len == expected.len && mem_cmp_bytes(data.ptr,expected.ptr,expected.len)==0 }
+    var plain: [112]u8
+    return tr.open(k,iv,data,plain[..]) == expected.len && mem_cmp_bytes(&plain[0],expected.ptr,expected.len)==0
+}
+fn set(bus: *void, path: *const u8, k: *const tr.Key, data: []const u8) -> bool {
+    let m = request(bus,w.ITEM,w.ENTRY,"SetSecret")
+    if m == null { return false }
+    defer sd_bus_message_unref(m)
+    if !w.start(m,'r',w.BODY) || !w.path(m,path) { return false }
+    if k.ready {
+        var iv: [16]u8
+        var buf: [96]u8
+        let n = tr.seal(k,iv[..],data,buf[..])
+        if n < 0 || !w.bytes(m,iv[..]) || !w.bytes(m,buf[..n]) { return false }
+    } else if !w.bytes(m,""[..]) || !w.bytes(m,data) { return false }
+    if !w.put(m,'s',"application/octet-stream") || !w.end(m) { return false }
+    let r = call(m)
+    defer sd_bus_message_unref(r)
+    return r != null
+}
+fn simple(bus: *void, path: *const u8, iface: *const u8, name: *const u8) -> bool {
+    let m = request(bus,path,iface,name)
+    if m == null { return false }
+    defer sd_bus_message_unref(m)
+    let r = call(m)
+    defer sd_bus_message_unref(r)
+    if r == null { return false }
+    if str_equal(name,"Stats") {
+        var enc: i64
+        var plain: i64
+        if sd_bus_message_read_basic(r,'x',&enc) <= 0 || sd_bus_message_read_basic(r,'x',&plain) <= 0 { return false }
+        io_print("stock libsecret sessions, encrypted = ")
+        io_print_i64(enc)
+        io_print(", plain = ")
+        io_print_i64(plain)
+        io_println("")
+        return enc + plain >= 2
+    }
+    return true
+}
+// Command line arguments contain only public metadata. Compare stdout in
+// memory and never include the returned bytes in failure messages.
+fn tool(argv: []const *const u8, input: []const u8, output: []const u8, code: i64) -> bool {
+    let opts = ProcOpts { stdin_mode:PROC_STDIO_PIPE,stdout_mode:PROC_STDIO_PIPE }
+    let p = proc_spawn(argv,&opts)
+    if p == null { return false }
+    let sent = input.len == 0 || proc_write_stdin(p,input.ptr,input.len) == input.len
+    proc_close_stdin(p)
+    var buf: [128]u8
+    var used = 0
+    while used < 128 {
+        let n = proc_read_stdout(p,&buf[used],128-used)
+        if n <= 0 { break }
+        used += n
+    }
+    var st: ProcStatus
+    return proc_wait(p,&st)==0 && st.exited && st.exit_code==code && sent && used==output.len &&
+        mem_cmp_bytes(&buf[0],output.ptr,used)==0
+}
+fn test_bus(bus: *void) {
+    let store = [TOOL as *const u8,"store","--label=Example","purpose","interop"]
+    let read = [TOOL as *const u8,"lookup","purpose","interop"]
+    let missing = [TOOL as *const u8,"lookup","purpose","other"]
+    let remove = [TOOL as *const u8,"clear","purpose","interop"]
+    let original = "first example"[..]
+    let next = "replacement"[..]
+    let empty = ""[..]
+    test_expect(tool(store[..],original,empty,0),"libsecret store")
+    test_expect(tool(read[..],empty,original,0),"libsecret lookup")
+    test_expect(tool(missing[..],empty,empty,1),"different attributes do not match")
+    test_expect(tool(store[..],next,empty,0),"libsecret replace")
+    test_expect(tool(read[..],empty,next,0),"libsecret read updated item")
+    test_expect(simple(bus,w.ROOT,DRIVER,"Stats"),"observed stock client's actual sessions")
+
+    var k: tr.Key
+    defer tr.clear(&k)
+    var path: [96]u8
+    test_expect(negotiate(bus,"not-supported",path[..],&k),"unknown algorithm")
+    let binary = [0u8,255u8,0u8,5u8]
+    for alg in [tr.PLAIN,tr.ENCRYPTED] {
+        test_expect(negotiate(bus,alg,path[..],&k),"open session")
+        test_expect(get(bus,&path[0],&k,next,false),"read libsecret value")
+        var second: *void
+        if sd_bus_open_user(&second) < 0 { test_expect(false,"second connection"); return }
+        defer sd_bus_close_unref(second)
+        test_expect(get(second,&path[0],&k,next,true),"scope session to the opening connection")
+        test_expect(set(bus,&path[0],&k,binary[..]) && get(bus,&path[0],&k,binary[..],false),"binary value")
+        test_expect(set(bus,&path[0],&k,next),"restore text")
+        test_expect(simple(bus,&path[0],w.SESSION,"Close"),"close session")
+        test_expect(get(bus,&path[0],&k,next,true),"closed session cannot read")
+        tr.clear(&k)
+    }
+    for i in 0..20 {
+        var other: *void
+        if sd_bus_open_user(&other)<0 { test_expect(false,"fixture connection"); return }
+        defer sd_bus_close_unref(other)
+        test_expect(negotiate(other,tr.PLAIN,path[..],&k),"cleanup on caller disconnect")
+    }
+    test_expect(tool(remove[..],empty,empty,0),"libsecret clear")
+    test_expect(tool(read[..],empty,empty,1),"item is gone")
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_KEYRING_TEST") || !env_has("DBUS_SESSION_BUS_ADDRESS") { return 2 }
+    var bus: *void
+    if sd_bus_open_user(&bus) < 0 { return 3 }
+    defer sd_bus_close_unref(bus)
+    let opts = ProcOpts { stdout_mode:PROC_STDIO_PIPE }
+    let argv = ["/suite/provider" as *const u8]
+    let child = proc_spawn(argv[..],&opts)
+    if child == null { return 4 }
+    var mark: u8
+    let started = proc_read_stdout(child,&mark,1)==1 && mark=='R'
+    test_expect(started,"provider acquired private bus name")
+    if started {
+        test_bus(bus)
+        test_expect(simple(bus,w.ROOT,DRIVER,"Stop"),"controlled shutdown")
+    }
+    var status: ProcStatus
+    test_expect(proc_wait(child,&status)==0 && status.exited && status.exit_code==0,"provider exited cleanly")
+    return test_finish()
+}

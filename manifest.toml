@@ -1,0 +1,18 @@
+name = "lopix-keyring"
+version = "0.1.0-dev"
+kind = "experimental"
+platform = "x86_64-linux-gnu"
+compiler = "ficshc 26.3.4.1"
+build = ["GNU Make", "git", "tar", "sed", "lopix-libs (dependencies.lock)"]
+
+[runtime]
+provider = ["libc.so.6", "libsystemd.so.0 (245+)", "user D-Bus"]
+crypto = "OpenSSL 3.2+ with the required algorithms"
+[crypto_abi]
+3 = "libcrypto.so.3"
+4 = "libcrypto.so.4"
+
+[tests]
+isolation = ["bubblewrap", "timeout", "dbus-run-session", "dbus-daemon"]
+client = ["secret-tool", "libsecret-1.so.0"]
+pam = ["libpam.so.0 with pam_start_confdir"]

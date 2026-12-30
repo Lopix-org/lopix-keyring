@@ -1,0 +1,23 @@
+import std.testing
+import std.env
+struct Calls { auth: i32, opened: i32, closed: i32 }
+struct Conv { talk: fn(i32,*void,*void,*void) -> i32, data: *void }
+extern "/suite/pam_probe.so" fn probe_calls() -> *const Calls
+extern "libpam.so.0" fn pam_start_confdir(name: *const u8, user: *const u8, conv: *const Conv, dir: *const u8, p: **void) -> i32
+extern "libpam.so.0" fn pam_authenticate(p: *void, flags: i32) -> i32
+extern "libpam.so.0" fn pam_open_session(p: *void, flags: i32) -> i32
+extern "libpam.so.0" fn pam_close_session(p: *void, flags: i32) -> i32
+extern "libpam.so.0" fn pam_end(p: *void, status: i32) -> i32
+fn refuse(n: i32, questions: *void, answers: *void, context: *void) -> i32 { return 19 }
+fn main() -> i64 {
+    if !env_has("LOPIX_KEYRING_TEST") { return 2 }
+    let conv = Conv { talk:refuse }
+    var p: *void
+    if pam_start_confdir("lopix-probe","fixture",&conv,"/suite",&p) != 0 { return 3 }
+    let calls = probe_calls()
+    test_expect(pam_authenticate(p,0) == 7 && calls.auth == 1,"PAM calls FicshScript auth")
+    test_expect(pam_open_session(p,0) == 14 && calls.opened == 1,"PAM calls open")
+    test_expect(pam_close_session(p,0) == 14 && calls.closed == 1,"PAM calls close")
+    test_expect(pam_end(p,7) == 0,"PAM end")
+    return test_finish()
+}
