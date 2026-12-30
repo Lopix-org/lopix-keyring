@@ -45,7 +45,7 @@ test -x "$helper"
 install -m644 /usr/share/doc/lopix-keyring-login/examples/pam-greetd-lopix.example /etc/pam.d/greetd
 vt=1
 case "$scenario" in
-    normal|denied|changed|passwordless|expired|logout|slow|delayed) ;;
+    normal|denied|changed|passwordless|expired|early|logout|slow|delayed) ;;
     account) chage -E 1970-01-02 trial ;;
     missing) mv "$helper" "$helper.off" ;;
     unsafe) chmod 0644 "$vault/vault.v1" ;;
@@ -82,6 +82,7 @@ else
     grep -qx 'Active=yes' "$dir/user/desktop.log"
     case "$scenario" in
         normal) grep -Fxq "('unlocked',)" "$dir/user/state" ;;
+        early) sleep .5 ;;
         logout)
             sleep .5
             test -s "$dir/user/closed"

@@ -14,24 +14,40 @@ case "$scenario" in
         test -f "$dir/delayed"
         if ps -eo comm= | grep -q '^lopix-keyring-l$'; then exit 5; fi
         echo 'LOPIX delayed launcher reaped before desktop start' ;;
+    early)
+        test -S "$socket"
+        touch "$dir/user/done"
+        exit 0 ;;
     logout)
         # End the greetd session during a connected, incomplete delivery.
         # Never send a request. The child checks for EOF with no payload.
         python3 - "$socket" <<'PY'
 import os, select, socket, sys, time
 from pathlib import Path
+# Start the EOF observer before timing the request. Keep the same logind
+# session, but detach its terminal so a VT hangup cannot kill the observer
+# between the PAM close and its result write. The observer exits in 200 ms.
+ready, notify = os.pipe()
+if os.fork():
+    os.close(notify)
+    assert os.read(ready, 1) == b"R"
+    os._exit(0)
+os.close(ready)
+os.setsid()
 with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as channel:
     channel.settimeout(.2)
     start = time.monotonic()
     channel.connect(sys.argv[1])
-    # Synchronize while the socket is connected and the session is live.
-    # The relay waits 250 ms for the first request, starting after accept.
+    # The real relay unlinks the endpoint as soon as it accepts. Require
+    # that specific transition before allowing the session to end.
     assert not select.select([channel], [], [], .025)[0]
-    if os.fork() == 0:
-        assert channel.recv(1) == b""
-        elapsed = time.monotonic() - start
-        assert elapsed < .20
-        Path("/run/lopix-trial/user/closed").write_text(str(round(elapsed * 1000)))
+    assert not Path(sys.argv[1]).exists()
+    os.write(notify, b"R")
+    os.close(notify)
+    assert channel.recv(1) == b""
+    elapsed = time.monotonic() - start
+    assert elapsed < .20
+    Path("/run/lopix-trial/user/closed").write_text(str(round(elapsed * 1000)))
 PY
         touch "$dir/user/done"
         exit 0 ;;

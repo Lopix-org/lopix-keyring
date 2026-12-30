@@ -12,6 +12,13 @@ import std.os
 import std.net
 
 const LIFETIME_MS = 8000
+// The greeting terminal may hang up before PAM closes its control FD.
+// Let normal cleanup wipe the candidate and unlink the socket on either
+// notification. Only the standalone relay changes its signal handlers.
+var stopping: i32
+extern "libc.so.6" fn signal(number: i32, handler: fn(i32)) -> *void
+fn cancelled(sig: i32) { @atomic_store(&stopping,1,relaxed) }
+
 struct Manager { session: seat.Session, leader: i32, pidfd: i32, born: i64 }
 extern "libsystemd.so.0" fn sd_session_get_leader(id: *const u8, pid: *i32) -> i32
 extern "libc.so.6" fn umask(mask: u32) -> u32
@@ -30,7 +37,7 @@ fn pin(fd: i32) -> i32 {
 }
 fn valid(m: *const Manager) -> bool {
     var leader: i32
-    return seat.active(&m.session) && sd_session_get_leader(&m.session.name[0],&leader)==0 &&
+    return @atomic_load(&stopping,relaxed)==0 && seat.active(&m.session) && sd_session_get_leader(&m.session.name[0],&leader)==0 &&
         leader==m.leader && seat.member(&m.session,leader) &&
         id.executable(leader,id.GREETD) && seat.quiet(m.pidfd) &&
         seat.quiet(0) && seat.within(m.born,LIFETIME_MS)
@@ -70,7 +77,8 @@ fn offer(m: *const Manager) -> bool {
     let _ = umask(0x7f)
     if bind(fd,&s.address,sizeof(seat.Address) as u32)!=0 { return false }
     let path = &s.address.path[0]
-    defer d.unlinkat(-100,path,0)
+    var bound = true
+    defer { if bound { d.unlinkat(-100,path,0) } }
     if chown(path,s.uid,~0u32)!=0 || listen(fd,1)!=0 { return false }
     var frame = p.reserve(h.SIZE)
     defer p.release(&frame)
@@ -81,6 +89,9 @@ fn offer(m: *const Manager) -> bool {
     let client = accept4(fd,null,null,0x80800)
     if client<0 { return false }
     defer os_close(client as i64)
+    // One accepted connection consumes the offer, even before a request.
+    if d.unlinkat(-100,path,0)!=0 { return false }
+    bound = false
     var peer: h.Peer
     if !seat.peer(client,s.uid,&peer) { return false }
     let ref = pin(client)
@@ -108,6 +119,8 @@ fn main() -> i64 {
     let child = reader.fork()
     if child<0 { return 1 }
     if child>0 { return 0 }
+    if signal(1,cancelled) as i64 == -1 || signal(15,cancelled) as i64 == -1 ||
+       signal(2,cancelled) as i64 == -1 { return 1 }
     if !offer(&m) { return 1 }
     return 0
 }
