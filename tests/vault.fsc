@@ -280,6 +280,14 @@ fn main(argc: i64, argv: **u8) -> i64 {
     defer os_close(parent as i64)
     var writer: d.Writer
     defer d.close(&writer)
+    if argc==1 {
+        test_expect(fchmod(parent,0x1fd)==0 && !d.acquire(&writer,parent,true),"refuse group-writable data parent")
+        test_expect(fchmod(parent,0x1ef)==0 && !d.acquire(&writer,parent,true),"refuse world-writable data parent")
+        test_expect(fchmod(parent,0x1ed)==0 && d.acquire(&writer,parent,true) &&
+            d.inspect(writer.dir,true)==0,"owner-controlled 0755 data parent, private keyring")
+        d.close(&writer)
+        if fchmod(parent,0x1c0)!=0 { return 3 }
+    }
     if !d.acquire(&writer,parent,argc==1 || str_equal(argv[1],"create")) { return 4 }
     if argc==2 {
         if str_equal(argv[1],"create") { test_expect(start(&writer),"create snapshot") }

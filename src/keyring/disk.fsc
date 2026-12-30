@@ -1,4 +1,4 @@
-// Linux x86-64. The caller supplies the verified, already-open private
+// Linux x86-64. The caller supplies the verified, already-open Lopix
 // parent directory. Hold the sibling file lock across read and commit.
 import keyring.format as f
 import keyring.vault as v
@@ -38,8 +38,15 @@ fn inspect(fd: i32, dir: bool) -> i64 {
     if info.mode != 0x8180 || info.links != 1 || info.size > f.MAX_FILE { return -1 }
     return info.size as i64
 }
+// Other Lopix apps may have created the shared data parent with mode
+// 0755. Do not change that directory. Its private child remains 0700.
+fn owned_parent(fd: i32) -> bool {
+    var info: Info
+    return statx(fd,"",0x1000,0x7ff,&info)==0 && (info.mask & 0xb)==0xb &&
+           info.uid==geteuid() && (info.mode & 0xffd2)==0x41c0
+}
 fn acquire(w: *Writer, parent: i32, create: bool) -> bool {
-    if w.ready || getuid()==0 || getuid()!=geteuid() || inspect(parent,true)<0 { return false }
+    if w.ready || getuid()==0 || getuid()!=geteuid() || !owned_parent(parent) { return false }
     if create {
         if mkdirat(parent,"keyring",0x1c0) != 0 && __errno_location()[0] != 17 { return false }
         if fsync(parent) != 0 { return false }
