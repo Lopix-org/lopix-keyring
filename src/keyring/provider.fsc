@@ -2,6 +2,7 @@ import keyring.channel as ch
 import keyring.interfaces as xml
 import keyring.index as idx
 import keyring.objects as obj
+import keyring.management as manage
 import keyring.store as st
 import keyring.protection as p
 import keyring.disk as d
@@ -15,7 +16,7 @@ import std.env
 import std.os
 import std.mem
 
-struct Provider { vault: st.Vault, pool: *ss.Pool, prompt: prompts.Request, bus: *void, lost: bool, resident: []u8 }
+struct Provider { vault: st.Vault, memory: st.Vault, pool: *ss.Pool, prompt: prompts.Request, bus: *void, lost: bool, resident: []u8 }
 extern "libsystemd.so.0" fn sd_bus_flush(bus: *void) -> i32
 extern "libc.so.6" fn close_range(first: u32, last: u32, flags: i32) -> i32
 extern "libsystemd.so.0" fn sd_bus_get_unique_name(bus: *void, name: **const u8) -> i32
@@ -36,10 +37,11 @@ fn owner_change(m: *void, data: *void, e: *void) -> i32 {
     return 0
 }
 fn request_collection(a: *Provider, m: *void, r: *void) -> *const u8 {
-    let b = st.data(&a.vault)
+    var b = st.data(&a.vault)
     var meta: idx.Metadata
     var alias: *const u8
     if !idx.properties(m,&meta,true) || !w.read(m,'s',&alias) { return w.INVALID }
+    if str_equal(alias,"session") { b = st.data(&a.memory) }
     let name = idx.string(alias)
     let index = idx.alias(b,name)
     if index>=0 {
@@ -47,13 +49,21 @@ fn request_collection(a: *Provider, m: *void, r: *void) -> *const u8 {
         if !w.path(r,idx.collection(idx.group(b,index),&result)) || !w.path(r,"/") { return idx.FAILED }
         return null
     }
-    // Reserve 'session' for the volatile collection. Never put it on disk.
-    if str_equal(alias,"session") { return w.UNSUPPORTED }
+    if str_equal(alias,"session") { return idx.DENIED }
     // Index zero is the login collection. An app cannot consume this slot
     // with an unrelated alias and permanently disable first-use setup.
     if b.len==0 && !str_equal(alias,"default") { return "org.lopix.Keyring1.Error.InteractionRequired" }
     if !w.path(r,"/") { return idx.FAILED }
     return prompts.queue(&a.prompt,&a.vault,m,r,'C',idx.count(b),meta.label,name)
+}
+fn lock_session(a: *Provider) {
+    if a.memory.keys[0].len==0 { return }
+    st.clear_session(&a.memory)
+    var path: idx.Path
+    let group = idx.collection(idx.group(st.data(&a.memory),0),&path)
+    events.group_change(a.bus,group,false)
+    let names = ["Items" as *const u8]
+    events.invalidate(a.bus,group,w.GROUP,names[..])
 }
 fn locked(a: *Provider, group: i64) {
     if a.vault.keys[group].len==0 { return }
@@ -65,6 +75,8 @@ fn switch_lock(a: *Provider, m: *void, r: *void, unlock: bool) -> *const u8 {
     if !w.enter(m,'a',"o") { return w.INVALID }
     var targets: [idx.MAX_LOOKUPS]*const u8
     var refs: [idx.MAX_LOOKUPS]idx.Find
+    var temporary: [idx.MAX_LOOKUPS]bool
+    var interactive: [idx.MAX_LOOKUPS]bool
     var count = 0
     var pending = -1
     loop {
@@ -73,11 +85,13 @@ fn switch_lock(a: *Provider, m: *void, r: *void, unlock: bool) -> *const u8 {
         if rc<0 { return w.INVALID }
         if rc==0 { break }
         if count==idx.MAX_LOOKUPS { return idx.LIMIT }
-        let ref = idx.locate(st.data(&a.vault),path)
+        var ref = idx.locate(st.data(&a.memory),path)
+        temporary[count] = ref.group>=0
+        if !temporary[count] { ref = idx.locate(st.data(&a.vault),path) }
         if ref.group<0 { return w.NO_OBJECT }
-        if unlock && a.vault.keys[ref.group].len==0 {
-            if pending>=0 { return idx.LIMIT }
-            pending = count
+        if unlock && !temporary[count] && a.vault.keys[ref.group].len==0 {
+            interactive[count] = true
+            if pending<0 { pending = count }
         }
         targets[count] = path
         refs[count] = ref
@@ -86,17 +100,30 @@ fn switch_lock(a: *Provider, m: *void, r: *void, unlock: bool) -> *const u8 {
     if !w.leave(m) || !w.start(r,'a',"o") { return w.INVALID }
     if !unlock && count>0 { prompts.cancel(&a.prompt,&a.vault,a.bus) }
     for i in 0..count {
-        if !unlock { locked(a,refs[i].group) }
-        if i!=pending && !w.path(r,targets[i]) { return idx.FAILED }
+        if temporary[i] {
+            if !unlock { lock_session(a) }
+            else if a.memory.keys[0].len==0 {
+                if !a.prompt.allowed { return idx.DENIED }
+                if !st.unlock_session(&a.memory) { return idx.FAILED }
+                manage.announce(&a.memory,a.bus,0)
+            }
+        } else if !unlock { locked(a,refs[i].group) }
+        if !interactive[i] && !w.path(r,targets[i]) { return idx.FAILED }
     }
     if !w.end(r) { return idx.FAILED }
     if pending>=0 {
         let error = prompts.queue(&a.prompt,&a.vault,m,r,'U',refs[pending].group,""[..],""[..])
-        if error==null && !w.copy(a.prompt.requested.bytes[..],targets[pending]) {
-            prompts.cancel(&a.prompt,&a.vault,null)
-            return w.INVALID
+        if error!=null { return error }
+        for i in 0..count {
+            if !interactive[i] { continue }
+            if !w.copy(a.prompt.requested[a.prompt.count].bytes[..],targets[i]) {
+                prompts.cancel(&a.prompt,&a.vault,null)
+                return w.INVALID
+            }
+            a.prompt.count += 1
+            a.prompt.pending[refs[i].group] = true
         }
-        return error
+        return null
     }
     if !w.path(r,"/") { return idx.FAILED }
     return null
@@ -130,20 +157,25 @@ fn endpoint(a: *Provider, m: *void, r: *void) -> *const u8 {
     }
     if w.method(m,w.API,"OpenSession","sv") { return ss.negotiate(a.pool,m,r) }
     if w.method(m,w.API,"CreateCollection","a{sv}s") { return request_collection(a,m,r) }
-    if w.method(m,w.API,"SearchItems","a{ss}") { return obj.search(s,m,r,-1) }
-    if w.method(m,w.API,"GetSecrets","aoo") { return obj.read(s,a.pool,root,m,r) }
+    if w.method(m,w.API,"SearchItems","a{ss}") { return obj.search(s,&a.memory,m,r,-1) }
+    if w.method(m,w.API,"GetSecrets","aoo") { return obj.read(s,&a.memory,a.pool,root,m,r) }
     if w.method(m,w.API,"Lock","ao") { return switch_lock(a,m,r,false) }
     if w.method(m,w.API,"Unlock","ao") { return switch_lock(a,m,r,true) }
+    if w.method(m,w.API,"SetAlias","so") { return manage.assign(s,a.bus,m) }
     if w.method(m,w.API,"ReadAlias","s") {
         var name: *const u8
         if !w.read(m,'s',&name) { return w.INVALID }
         var target: idx.Path
+        if str_equal(name,"session") {
+            if w.path(r,idx.collection(idx.group(st.data(&a.memory),0),&target)) { return null }
+            return idx.FAILED
+        }
         let i = idx.alias(b,idx.string(name))
         if i<0 { if w.path(r,"/") { return null } }
         else if w.path(r,idx.collection(idx.group(b,i),&target)) { return null }
         return idx.FAILED
     }
-    return obj.properties(s,root,m,r)
+    return obj.properties(s,&a.memory,root,m,r)
 }
 fn serve(a: *Provider, m: *void, r: *void) -> *const u8 {
     let path = w.sd_bus_message_get_path(m)
@@ -152,7 +184,8 @@ fn serve(a: *Provider, m: *void, r: *void) -> *const u8 {
         if a.prompt.active && str_equal(path,&a.prompt.path[0]) &&
            str_equal(&a.prompt.owner[0],sd.sd_bus_message_get_sender(m)) { return xml.emit(r,xml.PROMPT) }
         if ss.find(a.pool,m,path)!=null { return xml.emit(r,xml.SESSION) }
-        let objref = idx.locate(st.data(&a.vault),path)
+        var objref = idx.locate(st.data(&a.memory),path)
+        if objref.group<0 { objref = idx.locate(st.data(&a.vault),path) }
         if objref.index>=0 { return xml.emit(r,xml.ITEM) }
         if objref.group>=0 { return xml.emit(r,xml.COLLECTION) }
         return w.NO_OBJECT
@@ -165,19 +198,30 @@ fn serve(a: *Provider, m: *void, r: *void) -> *const u8 {
         ss.release(slot)
         return null
     }
-    let s = &a.vault
-    if s.damaged { return idx.DAMAGED }
-    let ref = idx.locate(st.data(s),path)
+    var s = &a.memory
+    var ref = idx.locate(st.data(s),path)
+    if ref.group<0 {
+        s = &a.vault
+        if s.damaged { return idx.DAMAGED }
+        ref = idx.locate(st.data(s),path)
+    }
     if ref.group<0 { return w.NO_OBJECT }
     if ref.index<0 {
+        if w.method(m,w.PROPS,"Set","ssv") { return manage.rename(s,a.bus,ref.group,m) }
+        if w.method(m,w.GROUP,"Delete","") {
+            if ref.group==0 { return idx.DENIED }
+            let err = st.check(s,0)
+            if err!=null { return err }
+            return prompts.queue(&a.prompt,s,m,r,'D',ref.group,""[..],""[..])
+        }
         if w.method(m,w.GROUP,"CreateItem","a{sv}(oayays)b") { return obj.update(s,a.pool,a.bus,ref,m,r) }
-        if w.method(m,w.GROUP,"SearchItems","a{ss}") { return obj.search(s,m,r,ref.group) }
+        if w.method(m,w.GROUP,"SearchItems","a{ss}") { return obj.search(s,&a.memory,m,r,ref.group) }
     } else {
-        if w.method(m,w.ENTRY,"GetSecret","o") { return obj.read(s,a.pool,ref,m,r) }
+        if w.method(m,w.ENTRY,"GetSecret","o") { return obj.read(s,&a.memory,a.pool,ref,m,r) }
         if w.method(m,w.ENTRY,"Delete","") || w.method(m,w.ENTRY,"SetSecret","(oayays)") ||
            w.method(m,w.PROPS,"Set","ssv") { return obj.update(s,a.pool,a.bus,ref,m,r) }
     }
-    return obj.properties(s,ref,m,r)
+    return obj.properties(s,&a.memory,ref,m,r)
 }
 fn handle(a: *Provider, m: *void) -> bool {
     if w.sd_bus_message_is_method_call(m,null,null)<=0 { return true }
@@ -198,6 +242,7 @@ fn lifecycle(a: *Provider) -> bool {
         a.prompt.allowed = false
         prompts.cancel(&a.prompt,&a.vault,a.bus)
         if op=='L' {
+            lock_session(a)
             for i in 0..idx.count(st.data(&a.vault)) { locked(a,i) }
             ss.drop(a.pool,null)
         }
@@ -214,7 +259,7 @@ fn acquire(a: *Provider, program: *const u8) -> i64 {
     if a.resident.len==0 { return 3 }
     a.pool = a.resident.ptr as *ss.Pool
     a.prompt.program = program
-    if !st.open(&a.vault) || sd.sd_bus_open_user(&a.bus)<0 { return 3 }
+    if !st.open(&a.vault) || !st.open_session(&a.memory) || sd.sd_bus_open_user(&a.bus)<0 { return 3 }
     if w.sd_bus_add_match(a.bus,null,"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus'",owner_change,a)<0 ||
        w.sd_bus_request_name(a.bus,w.SERVICE,0)<=0 { return 4 }
     if !ch.tell(0,'R') { return 5 }
@@ -223,6 +268,7 @@ fn acquire(a: *Provider, program: *const u8) -> i64 {
 fn release(a: *Provider) {
     prompts.cancel(&a.prompt,&a.vault,null)
     if a.bus!=null { sd.sd_bus_close_unref(a.bus) }
+    st.close(&a.memory)
     st.close(&a.vault)
     p.release(&a.resident)
 }
@@ -251,7 +297,7 @@ fn dispatch(a: *Provider) -> i64 {
         if rc>0 && dispatches<16 { continue }
         dispatches = 0
         if ch.ready(0,0) || a.lost || a.vault.interrupted { continue }
-        prompts.pump(&a.prompt,&a.vault,a.bus,a.pool)
+        prompts.pump(&a.prompt,&a.vault,a.bus,a.pool,&a.memory)
         if rc>0 { continue }
         var fds: [3]ch.Poll
         fds[0] = ch.Poll { fd:0,events:1 }

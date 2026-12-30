@@ -26,7 +26,7 @@ fn list(r: *void, b: []const u8, group: i64, filter: *const idx.Attrs) -> bool {
     }
     return true
 }
-fn search(s: *st.Vault, m: *void, r: *void, group: i64) -> *const u8 {
+fn search(s: *st.Vault, memory: *st.Vault, m: *void, r: *void, group: i64) -> *const u8 {
     var filter: idx.Attrs
     if !idx.read_attrs(m,&filter) { return w.INVALID }
     let b = st.data(s)
@@ -39,6 +39,7 @@ fn search(s: *st.Vault, m: *void, r: *void, group: i64) -> *const u8 {
         for i in 0..idx.count(b) {
             if (s.keys[i].len==0)==state && !list(r,b,i,&filter) { return idx.FAILED }
         }
+        if (memory.keys[0].len==0)==state && !list(r,st.data(memory),0,&filter) { return idx.FAILED }
         if !w.end(r) { return idx.FAILED }
     }
     return null
@@ -51,7 +52,7 @@ fn attr_map(r: *void, a: *const idx.Attrs) -> bool {
     }
     return w.end(r)
 }
-fn property(s: *st.Vault, ref: idx.Find, r: *void, name: *const u8, all: bool) -> bool {
+fn property(s: *st.Vault, memory: *st.Vault, ref: idx.Find, r: *void, name: *const u8, all: bool) -> bool {
     let root = ref.group<0
     let is_item = ref.index>=0
     let b = st.data(s)
@@ -72,6 +73,7 @@ fn property(s: *st.Vault, ref: idx.Find, r: *void, name: *const u8, all: bool) -
         for i in 0..idx.count(b) {
             if !w.path(r,idx.collection(idx.group(b,i),&path)) { return false }
         }
+        if !w.path(r,idx.collection(idx.group(st.data(memory),0),&path)) { return false }
         if !w.end(r) { return false }
     } else if str_equal(name,"Items") {
         if !w.start(r,'a',"o") || !list(r,b,ref.group,null) || !w.end(r) { return false }
@@ -91,12 +93,12 @@ fn property(s: *st.Vault, ref: idx.Find, r: *void, name: *const u8, all: bool) -
     }
     return w.end(r) && (!all || w.end(r))
 }
-fn properties(s: *st.Vault, ref: idx.Find, m: *void, r: *void) -> *const u8 {
+fn properties(s: *st.Vault, memory: *st.Vault, ref: idx.Find, m: *void, r: *void) -> *const u8 {
     var iface: *const u8 = w.API
     if ref.index>=0 { iface = w.ENTRY } else if ref.group>=0 { iface = w.GROUP }
     if w.method(m,w.PROPS,"Get","ss") {
         var name: *const u8
-        if !w.get(m,'s',iface) || !w.read(m,'s',&name) || !property(s,ref,r,name,false) {
+        if !w.get(m,'s',iface) || !w.read(m,'s',&name) || !property(s,memory,ref,r,name,false) {
             return "org.freedesktop.DBus.Error.UnknownProperty"
         }
         return null
@@ -104,18 +106,18 @@ fn properties(s: *st.Vault, ref: idx.Find, m: *void, r: *void) -> *const u8 {
     if !w.method(m,w.PROPS,"GetAll","s") { return w.UNSUPPORTED }
     if !w.get(m,'s',iface) || !w.start(r,'a',"{sv}") { return w.INVALID }
     if ref.group<0 {
-        if !property(s,ref,r,"Collections",true) { return idx.FAILED }
+        if !property(s,memory,ref,r,"Collections",true) { return idx.FAILED }
     } else {
         var extra: *const u8 = "Items"
         if ref.index>=0 { extra = "Attributes" }
         for name in [extra,"Label","Locked","Created","Modified"] {
-            if !property(s,ref,r,name,true) { return idx.FAILED }
+            if !property(s,memory,ref,r,name,true) { return idx.FAILED }
         }
     }
     if !w.end(r) { return idx.FAILED }
     return null
 }
-fn read(s: *st.Vault, pool: *ss.Pool, ref: idx.Find, m: *void, r: *void) -> *const u8 {
+fn read(s: *st.Vault, memory: *st.Vault, pool: *ss.Pool, ref: idx.Find, m: *void, r: *void) -> *const u8 {
     var paths: [idx.MAX_LOOKUPS]*const u8
     var count = 0
     let bulk = ref.group<0
@@ -143,10 +145,15 @@ fn read(s: *st.Vault, pool: *ss.Pool, ref: idx.Find, m: *void, r: *void) -> *con
         var duplicate: bool
         for j in 0..i { if str_equal(paths[i],paths[j]) { duplicate = true; break } }
         if duplicate { continue }
-        let item = idx.locate(st.data(s),paths[i])
-        if item.index<0 || s.keys[item.group].len==0 { continue }
+        var selected = s
+        var item = idx.locate(st.data(s),paths[i])
+        if item.group<0 {
+            selected = memory
+            item = idx.locate(st.data(memory),paths[i])
+        }
+        if item.index<0 || selected.keys[item.group].len==0 { continue }
         if !w.start(r,'e',"o(oayays)") || !w.path(r,paths[i]) { return idx.FAILED }
-        let error = st.pack(s,item,slot,r,&budget)
+        let error = st.pack(selected,item,slot,r,&budget)
         if error!=null { return error }
         if !w.end(r) { return idx.FAILED }
     }

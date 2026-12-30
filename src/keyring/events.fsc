@@ -11,6 +11,21 @@ fn changed(bus: *void, path: *const u8, iface: *const u8, name: *const u8, targe
     defer sd.sd_bus_message_unref(m)
     return w.path(m,target) && w.sd_bus_send(bus,m,null)>=0
 }
+// libsecret consults its cached Collections property when processing
+// collection signals. Publish the current paths, never an empty invalidation.
+fn collections(bus: *void, b: []const u8, memory: []const u8) -> bool {
+    var m: *void
+    if sd_bus_message_new_signal(bus,&m,w.ROOT,w.PROPS,"PropertiesChanged")<0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    if !w.put(m,'s',w.API) || !w.start(m,'a',"{sv}") ||
+       !w.pair(m,"Collections","ao") || !w.start(m,'a',"o") { return false }
+    var path: idx.Path
+    for i in 0..idx.count(b) {
+        if !w.path(m,idx.collection(idx.group(b,i),&path)) { return false }
+    }
+    return w.path(m,idx.collection(idx.group(memory,0),&path)) && w.end(m) &&
+        w.done(m) && w.end(m) && w.start(m,'a',"s") && w.end(m) && w.sd_bus_send(bus,m,null)>=0
+}
 // Invalidate lazily. Signals never contain values or searchable attributes.
 fn invalidate(bus: *void, path: *const u8, iface: *const u8, names: []const *const u8) -> bool {
     var m: *void
@@ -35,7 +50,8 @@ fn item_change(bus: *void, group: *const u8, path: *const u8, member: *const u8)
     invalidate(bus,group,w.GROUP,names[..])
     changed(bus,w.ROOT,w.API,"CollectionChanged",group)
 }
-fn completed(bus: *void, path: *const u8, owner: *const u8, list: bool, target: *const u8, error: *const u8) -> bool {
+fn completed(bus: *void, path: *const u8, owner: *const u8, list: bool, targets: []const idx.Path,
+             target: *const u8, error: *const u8) -> bool {
     var m: *void
     if sd_bus_message_new_signal(bus,&m,path,idx.PROMPT,"Completed")<0 { return false }
     defer sd.sd_bus_message_unref(m)
@@ -44,7 +60,11 @@ fn completed(bus: *void, path: *const u8, owner: *const u8, list: bool, target: 
     if error!=null {
         if !w.start(m,'v',"s") || !w.put(m,'s',error) { return false }
     } else if list {
-        if !w.start(m,'v',"ao") || !w.paths(m,target) { return false }
+        if !w.start(m,'v',"ao") || !w.start(m,'a',"o") { return false }
+        if target!=null {
+            for &item in targets { if !w.path(m,&item.bytes[0]) { return false } }
+        }
+        if !w.end(m) { return false }
     } else {
         if !w.start(m,'v',"o") { return false }
         if target!=null { if !w.path(m,target) { return false } }

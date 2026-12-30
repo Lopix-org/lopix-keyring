@@ -6,6 +6,7 @@ import keyring.index as idx
 import keyring.wire as w
 import keyring.events as events
 import keyring.store as store
+import keyring.management as manage
 import keyring.sessions as ss
 import keyring.protection as p
 import keyring.format as f
@@ -26,7 +27,8 @@ struct Request {
     program: *const u8, group: i64, owner: [256]u8, path: [96]u8,
     allowed: bool, active: bool, invoked: bool, generation: u64, mode: u8,
     epoch: u64, error: *const u8, deadline: i64, retry: i64, child: ch.Child, worker: Thread, job: Job,
-    requested: idx.Path
+    requested: [idx.MAX_LOOKUPS]idx.Path, count: i64,
+    pending: [f.MAX_GROUPS]bool, staged: [f.MAX_GROUPS][]u8
 }
 fn derive(j: *Job) {
     defer { p.release(&j.input); @atomic_store(&j.done,1,seq_cst) }
@@ -51,7 +53,11 @@ fn finish(q: *Request, bus: *void, target: *const u8) {
     if !q.active { return }
     ch.stop(&q.child)
     if bus!=null && q.invoked {
-        events.completed(bus,&q.path[0],&q.owner[0],q.mode=='U',target,q.error)
+        events.completed(bus,&q.path[0],&q.owner[0],q.mode=='U',q.requested[..q.count],target,q.error)
+    }
+    for i in 0..f.MAX_GROUPS {
+        p.release(&q.staged[i])
+        q.pending[i] = false
     }
     q.active = false
     q.invoked = false
@@ -79,7 +85,7 @@ fn queue(q: *Request, s: *store.Vault, m: *void, r: *void, mode: u8, group: i64,
     q.mode = mode
     q.error = null
     q.epoch = s.epoch
-    q.requested.bytes[0] = 0
+    q.count = 0
     q.deadline = os_clock_ns()+10000000000
     q.job = Job { group:group,mode:mode,generation:q.generation }
     if mode=='C' || mode=='R' {
@@ -109,10 +115,14 @@ fn invoke(q: *Request, s: *store.Vault, m: *void, bus: *void) -> *const u8 {
     if !w.read(m,'s',&window) || str_len(window)>255 { return w.INVALID }
     q.invoked = true
     q.deadline = os_clock_ns()+120000000000
+    display(q,s,bus)
+    return null
+}
+fn display(q: *Request, s: *store.Vault, bus: *void) {
     if !q.allowed || !ch.start(&q.child,q.program,true) {
         q.error = idx.OPERATION
         finish(q,bus,null)
-        return null
+        return
     }
     var msg: [256]u8
     msg[0] = q.mode
@@ -122,7 +132,6 @@ fn invoke(q: *Request, s: *store.Vault, m: *void, bus: *void) -> *const u8 {
     if label.len>255 { label = "Keyring"[..] }
     mem_copy_bytes(&msg[1],label.ptr,label.len)
     if ch.send(q.child.fd,&msg[0],(1+label.len) as u64,0x4040)!=1+label.len { q.error = idx.OPERATION; finish(q,bus,null) }
-    return null
 }
 fn submitted(q: *Request, s: *store.Vault) -> bool {
     q.error = idx.OPERATION
@@ -147,7 +156,7 @@ fn submitted(q: *Request, s: *store.Vault) -> bool {
     return s.busy
 }
 // Called after pending bus and lifecycle events are dispatched.
-fn pump(q: *Request, s: *store.Vault, bus: *void, pool: *ss.Pool) {
+fn pump(q: *Request, s: *store.Vault, bus: *void, pool: *ss.Pool, memory: *store.Vault) {
     if !q.active { return }
     if !q.allowed || os_clock_ns()>=q.deadline { cancel(q,s,bus); return }
     if !q.invoked { return }
@@ -173,6 +182,14 @@ fn pump(q: *Request, s: *store.Vault, bus: *void, pool: *ss.Pool) {
                 events.changed(bus,w.ROOT,w.API,"CollectionDeleted",idx.collection(idx.group(old,i),&removed))
             }
         }
+    } else if q.mode=='D' {
+        q.error = manage.remove(s,q.group,q.job.key,bus)
+        if q.error==null {
+            p.release(&q.job.key)
+            events.collections(bus,store.data(s),store.data(memory))
+            finish(q,bus,"/")
+            return
+        }
     } else if q.mode!='U' {
         q.error = store.commit(s,q.job.used,q.group,q.job.key)
     }
@@ -182,13 +199,36 @@ fn pump(q: *Request, s: *store.Vault, bus: *void, pool: *ss.Pool) {
         finish(q,bus,null)
         return
     }
+    var empty: []u8
+    if q.mode=='U' {
+        // Ask once per distinct collection. No key becomes available to
+        // another client until the entire request has succeeded.
+        q.staged[q.group] = q.job.key
+        q.job.key = empty
+        q.pending[q.group] = false
+        for i in 0..f.MAX_GROUPS {
+            if !q.pending[i] { continue }
+            q.group = i
+            q.job = Job { group:i,mode:'U',generation:q.generation }
+            display(q,s,bus)
+            return
+        }
+        for i in 0..f.MAX_GROUPS {
+            if q.staged[i].len==0 { continue }
+            p.release(&s.keys[i])
+            s.keys[i] = q.staged[i]
+            q.staged[i] = empty
+            manage.announce(s,bus,i)
+        }
+        finish(q,bus,"/")
+        return
+    }
     p.release(&s.keys[q.group])
     s.keys[q.group] = q.job.key
-    var empty: []u8
     q.job.key = empty
     var path: idx.Path
     let target = idx.collection(idx.group(store.data(s),q.group),&path)
     events.group_change(bus,target,q.mode=='C' || q.mode=='R')
-    if q.requested.bytes[0]!=0 { finish(q,bus,&q.requested.bytes[0]) }
-    else { finish(q,bus,target) }
+    if q.mode=='C' || q.mode=='R' { events.collections(bus,store.data(s),store.data(memory)) }
+    finish(q,bus,target)
 }

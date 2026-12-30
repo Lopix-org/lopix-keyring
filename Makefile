@@ -82,11 +82,15 @@ integration: $(OUT)/provider $(OUT)/suite
 .PHONY: native
 $(OUT)/native: $(LIBS)/ready | $(OUT)
 	$(COMPILE) $(LIBS)/tests/service/secrets.fsc -o $@
+$(OUT)/harness: tests/harness.fsc tests/collections.fsc $(MODS) $(LIBS)/ready | $(OUT)
+	$(COMPILE) -I tests $< -o $@
 BUS_PROGRAMS = $(OUT)/isolated $(OUT)/harness $(OUT)/prompt
 native: $(BUS_PROGRAMS) $(OUT)/native $(OUT)/restart
 	$(PRIVATE) dbus-run-session -- /suite/harness native setup store verify restart locked cancel unlock verify change restart locked unlock verify lock lookup-interactive remove missing store remove-item missing
 	$(PRIVATE) /suite/restart
-.PHONY: recovery
+.PHONY: recovery collections
+collections: $(BUS_PROGRAMS) $(OUT)/native
+	$(PRIVATE) dbus-run-session -- /suite/harness collections
 recovery: $(BUS_PROGRAMS) $(OUT)/native
 	$(PRIVATE) dbus-run-session -- /suite/harness recovery
 persistent: $(BUS_PROGRAMS)
@@ -102,7 +106,7 @@ abi: $(OUT)/provider $(OUT)/vault $(OUT)/transfer $(OUT)/lopix-keyring
 vault: $(OUT)/vault
 	$(PRIVATE) /suite/vault
 	ulimit -l 0 && $(PRIVATE) /suite/vault no-lock
-test: abi transfer pam integration vault native persistent recovery
+test: abi transfer pam integration vault native persistent recovery collections
 matrix:
 	$(MAKE) test MEMORY=fast CRYPTO_ABI=3
 	$(MAKE) test MEMORY=strict CRYPTO_ABI=3

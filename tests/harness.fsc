@@ -1,4 +1,5 @@
 import keyring.channel as ch
+import collections as groups
 import keyring.disk as d
 import keyring.format as f
 import std.process
@@ -124,6 +125,7 @@ fn stock(c: *ch.Child) {
     let second = [program,"store","--label=Second","purpose","interop","test","two"]
     let other = [program,"lookup","purpose","interop","test","two"]
     let remove = [program,"clear","purpose","interop","test","one"]
+    let lock = [program,"lock"]
     let empty = ""[..]
     let first = "sample-a"[..]
     let next = "sample-b"[..]
@@ -134,6 +136,7 @@ fn stock(c: *ch.Child) {
     test_expect(tool(store[..],next,empty,0),"replace")
     test_expect(tool(read[..],empty,next,0),"read replacement")
     test_expect(tool(other[..],empty,first,0),"other item stays unchanged")
+    test_expect(tool(lock[..],empty,empty,0) && tool(read[..],empty,next,0),"stock explicit lock and unlock")
     test_expect(stop(c) && start(c),"provider restart")
     test_expect(tool(read[..],empty,next,0),"unlock after restart")
     test_expect(control(c,'L') && control(c,'A'),"lifecycle lock")
@@ -193,6 +196,27 @@ fn recovery(c: *ch.Child) {
     test_expect(stop(c) && start(c) && reset()==sec.Result.Ok && archived(dir,bad) &&
         archived(dir,buf[..n]) && driver("missing"),"explicit recovery preserves damaged bytes and previous archive")
 }
+fn collections(c: *ch.Child) {
+    let program: *const u8 = "/usr/bin/secret-tool"
+    let store = [program,"store","--collection=/org/freedesktop/secrets/aliases/session","--label=Temporary","purpose","session-only"]
+    let read = [program,"lookup","purpose","session-only"]
+    let empty = ""[..]
+    let value = "volatile-example"[..]
+    var client: groups.State
+    if !groups.connect(&client) { test_expect(false,"private bus"); return }
+    defer sd.sd_bus_close_unref(client.bus)
+    var temporary: idx.Path
+    test_expect(groups.alias(&client,"session",&temporary) && !str_equal(&temporary.bytes[0],"/"),"session alias")
+    test_expect(tool(store[..],value,empty,0) && tool(read[..],empty,value,0),"stock session-only round trip")
+    test_expect(!fs_exists("/tmp/home/.local/share/lopix/keyring/vault.v1"),"session storage creates no persistent vault")
+    test_expect(groups.lock(&client,&temporary.bytes[0],"Lock") &&
+        groups.lock(&client,&temporary.bytes[0],"Unlock") && tool(read[..],empty,empty,1),"lock clears volatile items")
+    test_expect(tool(store[..],value,empty,0) && stop(c) && start(c) &&
+        tool(read[..],empty,empty,1),"volatile data gone on restart")
+    test_expect(driver("setup") && driver("store"),"login with persistent data")
+    groups.run()
+    test_expect(stop(c) && start(c) && driver("unlock") && driver("verify"),"login contents survive alias changes and deletion")
+}
 fn main(argc: i64, argv: **u8) -> i64 {
     if !env_has("LOPIX_KEYRING_TEST") || !env_has("DBUS_SESSION_BUS_ADDRESS") ||
         !fs_exists("/suite/isolated") || env_has("DISPLAY") { return 2 }
@@ -206,6 +230,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
         }
     } else if argc==2 && str_equal(argv[1],"stock") { stock(&c) }
     else if argc==2 && str_equal(argv[1],"recovery") { recovery(&c) }
+    else if argc==2 && str_equal(argv[1],"collections") { collections(&c) }
     else { return 5 }
     test_expect(stop(&c),"daemon exits on control channel closure")
     return test_finish()

@@ -1,0 +1,155 @@
+// Alias changes and collection metadata are authenticated by their owning
+// collection. A move updates both owners in the same durable snapshot.
+import keyring.wire as w
+import keyring.events as events
+import keyring.store as st
+import keyring.index as idx
+import keyring.format as f
+import keyring.protection as p
+import keyring.disk as d
+import keyring.vault as v
+import std.mem
+
+struct Edit { group: i64, label: []const u8, alias: []const u8, add: bool }
+fn metadata(g: []const u8, edit: *const Edit, out: []u8) -> i64 {
+    var names: f.Aliases
+    if !f.metadata(g[f.GROUP..f.GROUP+f.word(g,136)],&names) { return -1 }
+    var label = idx.label(g)
+    if edit.alias.len==0 { label = edit.label }
+    var pos = 0
+    if !idx.append(out,&pos,label) || pos+4>out.len { return -1 }
+    let count = pos
+    pos += 4
+    var n = 0
+    var insert = edit.add
+    for i in 0..names.count {
+        let name = names.names[i]
+        if insert && f.before(edit.alias,name) {
+            if !idx.append(out,&pos,edit.alias) { return -1 }
+            n += 1
+            insert = false
+        }
+        if !edit.add && f.same(name,edit.alias) { continue }
+        if !idx.append(out,&pos,name) { return -1 }
+        n += 1
+    }
+    if insert {
+        if !idx.append(out,&pos,edit.alias) { return -1 }
+        n += 1
+    }
+    if n>f.MAX_ALIASES { return -1 }
+    f.put(out,count,n)
+    return pos
+}
+// Read only from the unchanged snapshot. Build in original order, so no
+// intermediate state with a duplicate alias can be observed or committed.
+fn revise(s: *st.Vault, edits: []const Edit) -> *const u8 {
+    let b = st.data(s)
+    let dst = s.draft
+    if b.len==0 || f.word(b,32)==4294967295 { return idx.LIMIT }
+    for &edit in edits {
+        let err = st.check(s,edit.group)
+        if err!=null { return err }
+        if v.checked(b,edit.group,s.keys[edit.group])<0 { return idx.DAMAGED }
+    }
+    mem_copy_bytes(dst.ptr,b.ptr,f.HEADER)
+    var pos = f.HEADER
+    for i in 0..idx.count(b) {
+        let group = idx.group(b,i)
+        var action: *const Edit
+        for &edit in edits { if edit.group==i { action = edit } }
+        if action==null {
+            if group.len>dst.len-pos { return idx.LIMIT }
+            mem_copy_bytes(&dst[pos],group.ptr,group.len)
+            pos += group.len
+            continue
+        }
+        var buf: [f.MAX_META]u8
+        let n = metadata(group,action,buf[..])
+        let old = f.word(group,136)
+        let length = group.len-old+n
+        if n<0 || length>dst.len-pos { return idx.LIMIT }
+        let revised = dst[pos..pos+length]
+        mem_copy_bytes(revised.ptr,group.ptr,f.GROUP)
+        mem_copy_bytes(&revised[f.GROUP],&buf[0],n)
+        mem_copy_bytes(&revised[f.GROUP+n],&group[f.GROUP+old],group.len-f.GROUP-old)
+        f.put(revised,0,length)
+        f.put(revised,136,n)
+        pos += length
+    }
+    for &edit in edits {
+        let offset = f.offset(dst[..pos],edit.group)
+        // All edited groups receive exactly one common generation.
+        f.put(dst,32,f.word(b,32))
+        if v.finish(dst[..pos],offset,s.keys[edit.group])!=pos { return idx.FAILED }
+    }
+    if edits.len==1 { return st.commit(s,pos,edits[0].group,s.keys[edits[0].group]) }
+    let first = edits[0].group
+    let second = edits[1].group
+    return st.publish(s,pos,d.move_alias(&s.writer,b,dst[..pos],first,s.keys[first],second,s.keys[second]))
+}
+fn announce(s: *st.Vault, bus: *void, group: i64) {
+    var path: idx.Path
+    events.group_change(bus,idx.collection(idx.group(st.data(s),group),&path),false)
+}
+fn rename(s: *st.Vault, bus: *void, group: i64, m: *void) -> *const u8 {
+    var label: *const u8
+    if !w.get(m,'s',w.GROUP) || !w.get(m,'s',"Label") || !w.enter(m,'v',"s") ||
+       !w.read(m,'s',&label) || !w.leave(m) { return w.INVALID }
+    if str_len(label)>255 { return idx.LIMIT }
+    let edits = [Edit { group:group,label:idx.string(label) }]
+    let error = revise(s,edits[..])
+    if error==null { announce(s,bus,group) }
+    return error
+}
+fn assign(s: *st.Vault, bus: *void, m: *void) -> *const u8 {
+    var name: *const u8
+    var target: *const u8
+    if !w.read(m,'s',&name) || !w.read(m,'o',&target) || name[0]==0 || str_len(name)>255 { return w.INVALID }
+    if str_equal(name,"session") { return idx.DENIED }
+    let b = st.data(s)
+    let alias = idx.string(name)
+    let old = idx.alias(b,alias)
+    var next = -1
+    if !str_equal(target,"/") {
+        let ref = idx.locate(b,target)
+        if ref.group<0 || ref.index>=0 { return w.NO_OBJECT }
+        next = ref.group
+    }
+    if old==next { return null }
+    var edits: [2]Edit
+    var n = 0
+    if old>=0 { edits[n] = Edit { group:old,alias:alias }; n += 1 }
+    if next>=0 { edits[n] = Edit { group:next,alias:alias,add:true }; n += 1 }
+    let error = revise(s,edits[..n])
+    if error==null { for i in 0..n { announce(s,bus,edits[i].group) } }
+    return error
+}
+// The confirmed target is independently unlocked by the prompt worker.
+// Keep login at index zero. Authenticate the new generation under its key.
+fn remove(s: *st.Vault, group: i64, key: []const u8, bus: *void) -> *const u8 {
+    let b = st.data(s)
+    let count = idx.count(b)
+    if group<1 || group>=count { return idx.DENIED }
+    let error = st.check(s,0)
+    if error!=null { return error }
+    let target = idx.group(b,group)
+    var path: idx.Path
+    idx.collection(target,&path)
+    let start = f.offset(b,group)
+    let n = b.len-target.len
+    let draft = s.draft[..n]
+    mem_copy_bytes(draft.ptr,b.ptr,start)
+    if n>start { mem_copy_bytes(&draft[start],&b[start+target.len],n-start) }
+    f.put(draft,36,count-1)
+    if v.finish(draft,f.HEADER,s.keys[0])!=n { return idx.FAILED }
+    let rc = d.remove_group(&s.writer,b,draft,group,key,s.keys[0])
+    let failure = st.publish(s,n,rc)
+    if failure!=null { return failure }
+    p.release(&s.keys[group])
+    for i in group..count-1 { s.keys[i] = s.keys[i+1] }
+    var empty: []u8
+    s.keys[count-1] = empty
+    events.changed(bus,w.ROOT,w.API,"CollectionDeleted",&path.bytes[0])
+    return null
+}

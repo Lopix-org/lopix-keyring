@@ -15,7 +15,7 @@ import std.os
 import std.mem
 
 struct Vault {
-    writer: d.Writer, snapshot: []u8, draft: []u8, keys: [f.MAX_GROUPS][]u8,
+    temporary: bool, writer: d.Writer, snapshot: []u8, draft: []u8, keys: [f.MAX_GROUPS][]u8,
     used: i64, epoch: u64, archived_size: i64, damaged: bool, busy: bool, interrupted: bool
 }
 fn data(s: *const Vault) -> []const u8 { return s.snapshot[..s.used] }
@@ -25,9 +25,66 @@ fn lock(s: *Vault) {
 fn close(s: *Vault) {
     lock(s)
     d.close(&s.writer)
+    if s.temporary {
+        p.release(&s.snapshot)
+        p.release(&s.draft)
+    }
     if s.snapshot.len!=0 { let _ = os_munmap(s.snapshot.ptr,s.snapshot.len) }
     if s.draft.len!=0 { let _ = os_munmap(s.draft.ptr,s.draft.len) }
     *s = Vault {}
+}
+// Keep the session collection separate from every disk path and budget.
+// Its two locked buffers use the existing authenticated record implementation.
+// There is no password or wrapped key. Locking discards all items and the key.
+const VOLATILE_LIMIT = 512*1024
+fn clear_session(s: *Vault) {
+    if !s.temporary { return }
+    lock(s)
+    ssl.wipe(s.draft)
+    let n = f.GROUP+f.word(s.snapshot,f.HEADER+136)
+    ssl.wipe(s.snapshot[f.HEADER+n..])
+    s.used = f.HEADER+n+f.MAC
+    f.put(s.snapshot,12,s.used)
+    f.put(s.snapshot,f.HEADER,n+f.MAC)
+    f.put(s.snapshot,f.HEADER+140,0)
+}
+fn unlock_session(s: *Vault) -> bool {
+    if !s.temporary || s.keys[0].len!=0 || f.word(s.snapshot,f.HEADER+140)!=0 { return false }
+    var master = p.reserve(32)
+    if !ssl.random_bytes(master) || v.finish(s.snapshot[..s.used],f.HEADER,master)!=s.used {
+        p.release(&master)
+        return false
+    }
+    s.keys[0] = master
+    return true
+}
+fn open_session(s: *Vault) -> bool {
+    s.temporary = true
+    s.snapshot = p.reserve(VOLATILE_LIMIT)
+    s.draft = p.reserve(VOLATILE_LIMIT)
+    if s.snapshot.len==0 || s.draft.len==0 { return false }
+    let b = s.snapshot
+    mem_copy_bytes(b.ptr,f.MAGIC,8)
+    f.put(b,8,1)
+    if !ssl.random_bytes(b[16..32]) { return false }
+    f.put(b,36,1)
+    let g = b[f.HEADER..]
+    if !ssl.random_bytes(g[4..20]) { return false }
+    // Only the structural profile is reused. This in-memory collection
+    // never acquires a writer or passes through the password prompt.
+    f.put(g,20,1)
+    f.put(g,24,p.VERSION as i64)
+    f.put(g,28,p.COST as i64)
+    f.put(g,32,p.ITER as i64)
+    f.put(g,36,p.LANES as i64)
+    var pos = f.GROUP
+    if !idx.append(g,&pos,"Session"[..]) { return false }
+    f.put(g,pos,1)
+    pos += 4
+    if !idx.append(g,&pos,"session"[..]) { return false }
+    f.put(g,136,pos-f.GROUP)
+    clear_session(s)
+    return unlock_session(s)
 }
 fn child(parent: i32, name: *const u8) -> i32 {
     if d.mkdirat(parent,name,0x1c0)!=0 {
@@ -101,6 +158,12 @@ fn open(s: *Vault) -> bool {
 }
 fn commit(s: *Vault, n: i64, i: i64, key: []const u8) -> *const u8 {
     if n<=0 || n>f.MAX_FILE || s.damaged { return idx.FAILED }
+    if s.temporary {
+        if !d.valid_update(data(s),s.draft[..n],i,key) { return idx.FAILED }
+        let err = publish(s,n,d.Result.Saved)
+        ssl.wipe(s.draft)
+        return err
+    }
     return publish(s,n,d.commit(&s.writer,data(s),s.draft[..n],i,key))
 }
 fn reset(s: *Vault, n: i64, key: []const u8) -> *const u8 {

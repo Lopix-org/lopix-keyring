@@ -1,0 +1,159 @@
+// Private-bus caller. Every method goes over the installed interface.
+import keyring.index as idx
+import keyring.wire as w
+import lopix.service.bus as sd
+import std.os
+import std.mem
+import std.testing
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *sd.BusError, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_error_free(e: *sd.BusError)
+
+struct Signal { prompt: *const u8, done: bool, dismissed: bool }
+struct State { bus: *void, event: Signal }
+fn completed(m: *void, data: *void, error: *void) -> i32 {
+    let event = data as *Signal
+    if event.prompt==null || !str_equal(event.prompt,w.sd_bus_message_get_path(m)) { return 0 }
+    var dismissed: i32
+    if sd.sd_bus_message_read_basic(m,'b',&dismissed)>0 {
+        event.done = true
+        event.dismissed = dismissed!=0
+    }
+    return 0
+}
+fn request(c: *State, path: *const u8, iface: *const u8, name: *const u8) -> *void {
+    var m: *void
+    if sd.sd_bus_message_new_method_call(c.bus,&m,w.SERVICE,path,iface,name)<0 { return null }
+    return m
+}
+fn call(m: *void) -> *void {
+    var r: *void
+    if sd_bus_call(null,m,3000000,null,&r)<0 { return null }
+    return r
+}
+fn finish(m: *void, expected: *const u8) -> bool {
+    var err: sd.BusError
+    defer sd_bus_error_free(&err)
+    var r: *void
+    defer sd.sd_bus_message_unref(r)
+    let rc = sd_bus_call(null,m,3000000,&err,&r)
+    if expected==null { return rc>=0 }
+    return rc<0 && err.name!=null && str_equal(err.name,expected)
+}
+fn invoke(c: *State, path: *const u8) -> bool {
+    c.event = Signal { prompt:path }
+    defer { c.event.prompt = null }
+    let m = request(c,path,idx.PROMPT,"Prompt")
+    defer sd.sd_bus_message_unref(m)
+    if m==null || !w.put(m,'s',"") || !finish(m,null) { return false }
+    let deadline = os_clock_ns()+5000000000
+    while os_clock_ns()<deadline && !c.event.done {
+        let rc = sd.sd_bus_process(c.bus,null)
+        if rc<0 { return false }
+        if rc==0 { os_sleep_ms(2) }
+    }
+    return c.event.done && !c.event.dismissed
+}
+fn alias(c: *State, name: *const u8, out: *idx.Path) -> bool {
+    let m = request(c,w.ROOT,w.API,"ReadAlias")
+    defer sd.sd_bus_message_unref(m)
+    if m==null || !w.put(m,'s',name) { return false }
+    let r = call(m)
+    defer sd.sd_bus_message_unref(r)
+    var path: *const u8
+    return r!=null && w.read(r,'o',&path) && w.copy(out.bytes[..],path)
+}
+fn assign(c: *State, name: *const u8, target: *const u8, error: *const u8) -> bool {
+    let m = request(c,w.ROOT,w.API,"SetAlias")
+    defer sd.sd_bus_message_unref(m)
+    return m!=null && w.put(m,'s',name) && w.path(m,target) && finish(m,error)
+}
+fn create(c: *State, name: *const u8, out: *idx.Path) -> bool {
+    let m = request(c,w.ROOT,w.API,"CreateCollection")
+    defer sd.sd_bus_message_unref(m)
+    if m==null || !w.start(m,'a',"{sv}") || !w.pair(m,"org.freedesktop.Secret.Collection.Label","s") ||
+       !w.put(m,'s',"Fixture") || !w.done(m) || !w.end(m) || !w.put(m,'s',name) { return false }
+    let r = call(m)
+    defer sd.sd_bus_message_unref(r)
+    var group: *const u8
+    var prompt: *const u8
+    if r==null || !w.read(r,'o',&group) || !w.read(r,'o',&prompt) { return false }
+    if str_equal(prompt,"/") { return w.copy(out.bytes[..],group) }
+    return str_equal(group,"/") && invoke(c,prompt) && alias(c,name,out) && !str_equal(&out.bytes[0],"/")
+}
+fn rename(c: *State, path: *const u8, label: *const u8) -> bool {
+    let m = request(c,path,w.PROPS,"Set")
+    defer sd.sd_bus_message_unref(m)
+    return m!=null && w.put(m,'s',w.GROUP) && w.put(m,'s',"Label") && w.start(m,'v',"s") &&
+        w.put(m,'s',label) && w.end(m) && finish(m,null)
+}
+fn named(c: *State, path: *const u8, label: *const u8) -> bool {
+    let m = request(c,path,w.PROPS,"Get")
+    defer sd.sd_bus_message_unref(m)
+    if m==null || !w.put(m,'s',w.GROUP) || !w.put(m,'s',"Label") { return false }
+    let r = call(m)
+    defer sd.sd_bus_message_unref(r)
+    return r!=null && w.enter(r,'v',"s") && w.get(r,'s',label)
+}
+fn remove(c: *State, path: *const u8, denied: bool) -> bool {
+    let m = request(c,path,w.GROUP,"Delete")
+    defer sd.sd_bus_message_unref(m)
+    if m==null { return false }
+    if denied { return finish(m,idx.DENIED) }
+    let r = call(m)
+    defer sd.sd_bus_message_unref(r)
+    var prompt: *const u8
+    return r!=null && w.read(r,'o',&prompt) && !str_equal(prompt,"/") && invoke(c,prompt)
+}
+fn lock(c: *State, target: *const u8, op: *const u8) -> bool {
+    let m = request(c,w.ROOT,w.API,op)
+    defer sd.sd_bus_message_unref(m)
+    if m==null || !w.paths(m,target) { return false }
+    let r = call(m)
+    defer sd.sd_bus_message_unref(r)
+    return r!=null && w.enter(r,'a',"o") && w.get(r,'o',target) && w.leave(r) && w.get(r,'o',"/")
+}
+fn batch(c: *State, a: *const u8, b: *const u8) -> bool {
+    if !lock(c,a,"Lock") || !lock(c,b,"Lock") { return false }
+    let m = request(c,w.ROOT,w.API,"Unlock")
+    defer sd.sd_bus_message_unref(m)
+    if m==null || !w.start(m,'a',"o") || !w.path(m,a) || !w.path(m,b) || !w.end(m) { return false }
+    let r = call(m)
+    defer sd.sd_bus_message_unref(r)
+    var prompt: *const u8
+    return r!=null && w.enter(r,'a',"o") && w.leave(r) && w.read(r,'o',&prompt) &&
+        !str_equal(prompt,"/") && invoke(c,prompt) && rename(c,a,"Unlocked") && rename(c,b,"Another")
+}
+fn connect(c: *State) -> bool {
+    return sd.sd_bus_open_user(&c.bus)>=0 && w.sd_bus_add_match(c.bus,null,
+        "type='signal',interface='org.freedesktop.Secret.Prompt',member='Completed'",completed,&c.event)>=0
+}
+fn run() {
+    var c: State
+    defer sd.sd_bus_close_unref(c.bus)
+    var primary: idx.Path
+    var second: idx.Path
+    var third: idx.Path
+    var result: idx.Path
+    if !connect(&c) || !alias(&c,"default",&primary) { test_expect(false,"default alias"); return }
+    let a = &primary.bytes[0]
+    let b = &second.bytes[0]
+    let z = &third.bytes[0]
+    let current = &result.bytes[0]
+    if !create(&c,"alternate",&second) || !create(&c,"other",&third) {
+        test_expect(false,"two independently protected collections")
+        return
+    }
+    test_expect(create(&c,"alternate",&result) && str_equal(current,b),"existing alias resolves atomically")
+    test_expect(rename(&c,b,"Renamed") && named(&c,b,"Renamed"),"change collection label")
+    test_expect(assign(&c,"first",a,null) && assign(&c,"default",b,null) &&
+        alias(&c,"first",&result) && str_equal(current,a) && named(&c,w.DEFAULT,"Renamed"),"move alias across unlocked collections")
+    test_expect(assign(&c,"default",a,null) && assign(&c,"first","/",null) &&
+        alias(&c,"first",&result) && str_equal(current,"/"),"remove alternate alias")
+    test_expect(lock(&c,b,"Lock") && assign(&c,"default",b,idx.LOCKED) &&
+        alias(&c,"default",&result) && str_equal(a,current),"locked target cannot divert default")
+    test_expect(assign(&c,"session",a,idx.DENIED),"session cannot be redirected")
+    test_expect(batch(&c,b,z),"one completed request unlocks both collections")
+    test_expect(remove(&c,a,true),"login collection protected")
+    test_expect(remove(&c,b,false) && alias(&c,"alternate",&result) && str_equal(current,"/") &&
+        rename(&c,z,"Remaining"),"delete after confirmation and retain following unlocked key")
+}

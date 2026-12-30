@@ -18,7 +18,7 @@ fn main() -> i64 {
     var reply: [64]u8
     reply[0] = 1
     var pos = 5
-    if mode=='U' || mode=='P' {
+    if mode=='U' || mode=='P' || mode=='D' {
         var old: *const u8 = "example-one"
         if fs_exists("/tmp/new") { old = "example-two" }
         if fs_exists("/tmp/wrong") { old = "unrelated" }

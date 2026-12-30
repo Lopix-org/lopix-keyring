@@ -210,3 +210,42 @@ fn reset(w: *Writer, old: []const u8, next: []const u8, master: []const u8) -> R
     if fsync(w.dir)!=0 || !matches(w.dir,&archive[0],old) { return Result.Failed }
     return replace(w,old,next)
 }
+
+// Only alias metadata changes in a two-owner edit. Verify both owners,
+// the one-step generation, all unaffected records and the exact old bytes.
+fn move_alias(w: *Writer, old: []const u8, next: []const u8, a: i64, ka: []const u8,
+              b: i64, kb: []const u8) -> Result {
+    if a==b || !current(w) || v.checked(old,a,ka)<0 || v.checked(next,a,ka)<0 ||
+       v.checked(old,b,kb)<0 || v.checked(next,b,kb)<0 ||
+       !f.same(old[16..32],next[16..32]) || f.word(old,32)+1!=f.word(next,32) ||
+       f.word(old,36)!=f.word(next,36) { return Result.Failed }
+    for i in 0..f.word(old,36) {
+        let before = f.offset(old,i)
+        let after = f.offset(next,i)
+        let x = old[before..before+f.word(old,before)]
+        let y = next[after..after+f.word(next,after)]
+        if i!=a && i!=b {
+            if !f.same(x,y) { return Result.Failed }
+        } else if !f.same(x[4..132],y[4..132]) || f.word(y,132)!=f.word(next,32) ||
+           !f.same(x[f.GROUP+f.word(x,136)..x.len-f.MAC],y[f.GROUP+f.word(y,136)..y.len-f.MAC]) {
+            return Result.Failed
+        }
+    }
+    return replace(w,old,next)
+}
+fn remove_group(w: *Writer, old: []const u8, next: []const u8, group: i64, key: []const u8,
+                login: []const u8) -> Result {
+    if group<1 || !current(w) || v.checked(old,group,key)<0 || v.checked(old,0,login)<0 ||
+       v.checked(next,0,login)<0 || !f.same(old[16..32],next[16..32]) ||
+       f.word(old,32)+1!=f.word(next,32) || f.word(old,36)!=f.word(next,36)+1 ||
+       f.word(next,f.HEADER+132)!=f.word(next,32) { return Result.Failed }
+    let n = f.word(old,f.HEADER)
+    let end = f.HEADER+n
+    let start = f.offset(old,group)
+    if n!=f.word(next,f.HEADER) || old.len!=next.len+f.word(old,start) ||
+       !f.same(old[f.HEADER..f.HEADER+132],next[f.HEADER..f.HEADER+132]) ||
+       !f.same(old[f.HEADER+136..end-f.MAC],next[f.HEADER+136..end-f.MAC]) ||
+       !f.same(old[end..start],next[end..start]) ||
+       !f.same(old[start+f.word(old,start)..],next[start..]) { return Result.Failed }
+    return replace(w,old,next)
+}
