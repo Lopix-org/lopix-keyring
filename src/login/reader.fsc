@@ -1,0 +1,103 @@
+// Only the short-lived reader touches the home directory. It is forked by
+// the single-threaded relay before the relay holds any collection key.
+import login.identity as id
+import login.handoff as h
+import keyring.channel as ch
+import keyring.disk as d
+import keyring.protection as p
+import std.os
+
+extern "libc.so.6" fn getpid() -> i32
+extern "libc.so.6" fn fork() -> i32
+extern "libc.so.6" fn _exit(status: i32)
+extern "libc.so.6" fn signal(number: i32, how: i64) -> i64
+extern "libc.so.6" fn close_range(first: u32, last: u32, flags: i32) -> i32
+extern "libc.so.6" fn setgroups(count: u64, groups: *const u32) -> i32
+extern "libc.so.6" fn setresgid(real: u32, effective: u32, saved: u32) -> i32
+extern "libc.so.6" fn setresuid(real: u32, effective: u32, saved: u32) -> i32
+extern "libc.so.6" fn getresgid(real: *u32, effective: *u32, saved: *u32) -> i32
+extern "libc.so.6" fn getresuid(real: *u32, effective: *u32, saved: *u32) -> i32
+
+fn isolate(fd: i32, parent: i32, a: *const id.Account) -> bool {
+    var r: u32
+    var e: u32
+    var s: u32
+    // Retain only the reply endpoint. In particular, discard the PAM
+    // channel and all logind, listener and diagnostic descriptors.
+    return fd>0 && close_range(0,fd as u32-1,0)==0 && close_range(fd as u32+1,0xffffffff,0)==0 &&
+        p.prctl(38,1,0,0,0)==0 && setgroups(0,null)==0 &&
+        setresgid(a.gid,a.gid,a.gid)==0 && getresgid(&r,&e,&s)==0 &&
+        r==a.gid && e==a.gid && s==a.gid &&
+        setresuid(a.uid,a.uid,a.uid)==0 && getresuid(&r,&e,&s)==0 &&
+        r==a.uid && e==a.uid && s==a.uid && p.protect_process() &&
+        p.prctl(1,9,0,0,0)==0 && h.getppid()==parent
+}
+// Walk each component independently with O_NOFOLLOW. Require the existing
+// Desktop selection and the normal local XDG paths. No files are created.
+fn selected(home: i32) -> bool {
+    let config = d.openat(home,".config",d.DIR,0)
+    if config<0 { return false }
+    defer os_close(config as i64)
+    let app = d.openat(config,"lopix",d.DIR,0)
+    if app<0 { return false }
+    defer os_close(app as i64)
+    let fd = d.openat(app,"keyring.conf",d.FILE,0)
+    if fd<0 { return false }
+    defer os_close(fd as i64)
+    var b: [3]u8
+    var info: d.Info
+    return d.owned_parent(config) && d.owned_parent(app) &&
+        d.statx(fd,"",0x1000,0x20f,&info)==0 && (info.mask & 0x20f)==0x20f &&
+        info.uid==d.geteuid() && info.links==1 && info.size==2 && (info.mode & 0xffdb)==0x8180 &&
+        os_read(fd as i64,&b[0],3)==2 && (b[0]=='1' || b[0]=='3') && b[1]=='\n'
+}
+fn load(a: *const id.Account, prefix: []u8) -> bool {
+    let homes = d.openat(-100,"/home",d.DIR,0)
+    if homes<0 { return false }
+    defer os_close(homes as i64)
+    let home = d.openat(homes,&a.name[0],d.DIR,0)
+    if home<0 { return false }
+    defer os_close(home as i64)
+    if !d.owned_parent(home) || !selected(home) { return false }
+    let local = d.openat(home,".local",d.DIR,0)
+    if local<0 { return false }
+    defer os_close(local as i64)
+    let share = d.openat(local,"share",d.DIR,0)
+    if share<0 { return false }
+    defer os_close(share as i64)
+    let app = d.openat(share,"lopix",d.DIR,0)
+    if app<0 { return false }
+    defer os_close(app as i64)
+    if !d.owned_parent(local) || !d.owned_parent(share) || !d.owned_parent(app) { return false }
+    let vault = d.openat(app,"keyring",d.DIR,0)
+    if vault<0 { return false }
+    defer os_close(vault as i64)
+    if d.inspect(vault,true)!=0 { return false }
+    let fd = d.openat(vault,d.NAME,d.FILE,0)
+    if fd<0 { return false }
+    defer os_close(fd as i64)
+    return h.record(fd,prefix)
+}
+fn read(uid: u32, prefix: []u8) -> bool {
+    var a: id.Account
+    var pair: [2]i32
+    // The relay owns this one child. SIGCHLD = SIG_IGN makes the kernel
+    // reap it even if the reply arrives before _exit or the read times out.
+    // This runs in the standalone relay, never inside the PAM application.
+    if prefix.len!=h.PREFIX || d.getuid()!=0 || d.geteuid()!=0 ||
+       !id.local(uid,&a) || signal(17,1)==-1 || ch.socketpair(1,0x80005,0,&pair[0])!=0 { return false }
+    let parent = getpid()
+    let child = fork()
+    if child==0 {
+        var b: [h.PREFIX]u8
+        if isolate(pair[1],parent,&a) && load(&a,b[..]) &&
+           ch.send(pair[1],&b[0],h.PREFIX,0x4040)==h.PREFIX { _exit(0) }
+        _exit(1)
+    }
+    os_close(pair[1] as i64)
+    defer os_close(pair[0] as i64)
+    if child<0 { return false }
+    // Never let a stalled home mount hold login open. On failure the
+    // relay exits immediately, triggering the child's parent-death signal.
+    return ch.ready(pair[0],500) && ch.recv(pair[0],prefix.ptr,h.PREFIX,0x60)==h.PREFIX
+}

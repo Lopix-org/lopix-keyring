@@ -1,6 +1,8 @@
 // Real Linux-PAM transactions, synthetic accounts, private bus, generated
 // vault. Never select a system PAM service or alter an existing snapshot.
 import login.handoff as h
+import login.session as seat
+import login.transaction as t
 import keyring.channel as ch
 import keyring.store as st
 import keyring.disk as d
@@ -18,13 +20,14 @@ import std.os
 
 struct Conv { talk: fn(i32,*void,*void,*void) -> i32, data: *void }
 struct Links { record: i32, channel: i32 }
-extern "/suite/pam_lopix_keyring.so" fn fixture_bind(bound: *Links)
+extern "/suite/pam_lopix_fixture.so" fn fixture_bind(bound: *Links)
 extern "libpam.so.0" fn pam_start_confdir(name: *const u8, user: *const u8, conv: *const Conv, dir: *const u8, p: **void) -> i32
 extern "libpam.so.0" fn pam_authenticate(p: *void, flags: i32) -> i32
 extern "libpam.so.0" fn pam_acct_mgmt(p: *void, flags: i32) -> i32
 extern "libpam.so.0" fn pam_open_session(p: *void, flags: i32) -> i32
 extern "libpam.so.0" fn pam_close_session(p: *void, flags: i32) -> i32
 extern "libpam.so.0" fn pam_end(p: *void, status: i32) -> i32
+extern "libpam.so.0" fn pam_set_item(p: *void, item: i32, value: *const u8) -> i32
 var asked: bool
 extern "libc.so.6" fn getpid() -> i32
 fn refuse(n: i32, questions: *void, answers: *void, context: *void) -> i32 { asked = true; return 19 }
@@ -65,6 +68,15 @@ fn check_frames() -> bool {
     if fd<0 { return false }
     defer os_close(fd as i64)
     if !h.prepare(fd,"synthetic"[..],frame) { return false }
+    let n = f.word(frame,12)
+    test_expect(!h.validate(frame[..h.PREFIX-1],n) && !h.validate(frame[..h.PREFIX],n+1),
+        "reject truncated or inconsistent wrapping records")
+    frame[f.HEADER+28] ^= 1
+    var zero: [32]u8
+    test_expect(!h.unwrap("synthetic"[..],frame) && f.same(frame[h.PREFIX..],zero[..]),
+        "independently reject altered costs and discard any previous candidate")
+    frame[f.HEADER+28] ^= 1
+    if !h.unwrap("synthetic"[..],frame) { return false }
     frame[32] ^= 1
     test_expect(!h.accept(&store,frame),"reject changed generation")
     frame[32] ^= 1
@@ -75,6 +87,83 @@ fn check_frames() -> bool {
     test_expect(!h.accept(&store,frame),"index must authenticate before publishing the key")
     frame[h.PREFIX] ^= 1
     return h.accept(&store,frame) && !h.accept(&store,frame)
+}
+fn binding() -> bool {
+    var s = t.State { owner:getpid(),uid:1001,born:h.now(),length:1 }
+    s.name[0] = 'a'
+    s.pass[0] = 1
+    if !t.current(&s,1001,"a") || t.current(&s,1002,"a") || t.current(&s,1001,"b") { return false }
+    s.owner += 1
+    if t.current(&s,1001,"a") { return false }
+    s.owner = getpid()
+    s.born -= t.MAX_AGE_MS
+    if t.current(&s,1001,"a") { return false }
+    s.born = h.now()
+    t.forget(&s)
+    return !t.current(&s,1001,"a") && s.pass[0]==0
+}
+
+// Hold two independent PAM transactions in the same process. Reauthenticate
+// the second one without a password, then open it before the first one.
+fn overlapping() -> bool {
+    let conv = Conv { talk:refuse }
+    var a: *void
+    var b: *void
+    if pam_start_confdir("lopix-fixture","ok",&conv,"/suite",&a)!=0 { return false }
+    defer pam_end(a,0)
+    if pam_start_confdir("lopix-fixture","ok",&conv,"/suite",&b)!=0 { return false }
+    defer pam_end(b,0)
+    var pair: [2]i32
+    if ch.socketpair(1,0x80005,0,&pair[0])!=0 { return false }
+    defer os_close(pair[0] as i64)
+    defer os_close(pair[1] as i64)
+    let first = record()
+    if first<0 { return false }
+    defer os_close(first as i64)
+    let again = record()
+    if again<0 { return false }
+    defer os_close(again as i64)
+    var links = Links { record:first,channel:pair[0] }
+    defer fixture_bind(null)
+    fixture_bind(&links)
+    if pam_authenticate(a,0)!=0 { return false }
+    fixture_bind(&links)
+    if pam_authenticate(b,0)!=0 || pam_set_item(b,2,"passwordless")!=0 { return false }
+    fixture_bind(&links)
+    if pam_authenticate(b,0)!=0 || pam_acct_mgmt(b,0)!=0 || pam_open_session(b,0)!=0 ||
+       ch.ready(pair[1],0) || pam_acct_mgmt(a,0)!=0 || pam_open_session(a,0)!=0 { return false }
+    // A second open would have a fresh readable record if stale state
+    // were reused. Do not depend on EOF to prevent another delivery.
+    links.record = again
+    var frame = p.reserve(h.SIZE)
+    defer p.release(&frame)
+    return frame.len==h.SIZE && ch.recv(pair[1],frame.ptr,h.SIZE,0x60)==h.SIZE &&
+        pam_open_session(a,0)==0 && !ch.ready(pair[1],0) &&
+        pam_close_session(b,0)==0 && pam_close_session(a,0)==0
+}
+fn retire_control(close: bool) -> bool {
+    let conv = Conv { talk:refuse }
+    var pair: [2]i32
+    if ch.socketpair(1,0x80005,0,&pair[0])!=0 { return false }
+    var links = Links { record:-1,channel:pair[0] }
+    defer os_close(pair[1] as i64)
+    defer { if links.channel>=0 { os_close(links.channel as i64) } }
+    var handle: *void
+    if pam_start_confdir("lopix-fixture","control",&conv,"/suite",&handle)!=0 { return false }
+    defer { if handle!=null { pam_end(handle,0) } }
+    fixture_bind(&links)
+    defer fixture_bind(null)
+    if pam_authenticate(handle,0)!=0 || pam_acct_mgmt(handle,0)!=0 || pam_open_session(handle,0)!=0 ||
+       links.channel!=-1 || ch.ready(pair[1],0) { return false }
+    if close {
+        if pam_close_session(handle,0)!=0 { return false }
+    } else {
+        let rc = pam_end(handle,0)
+        handle = null
+        if rc!=0 { return false }
+    }
+    var b: u8
+    return ch.ready(pair[1],0) && ch.recv(pair[1],&b,1,0x60)==0
 }
 fn launch(path: *const u8, pipe: i32, child: *ch.Child) -> bool {
     var pair: [2]i32
@@ -128,7 +217,7 @@ fn transaction(mode: *const u8) -> bool {
     var helper: ch.Child
     defer ch.stop(&helper)
     helper.fd = -1
-    if !nohelper && !launch("/suite/lopix-keyring-login",pair[0],&helper) {
+    if !nohelper && !launch("/suite/fixture-relay",pair[0],&helper) {
         os_close(pair[0] as i64)
         return false
     }
@@ -181,6 +270,36 @@ fn rewrap() -> bool {
     defer p.release(&key)
     return st.commit(&store,store.used,0,key)==null
 }
+fn peer_identity() -> bool {
+    var pair: [2]i32
+    if ch.socketpair(1,seat.FLAGS,0,&pair[0])!=0 { return false }
+    defer os_close(pair[0] as i64)
+    defer os_close(pair[1] as i64)
+    var peer: h.Peer
+    return seat.peer(pair[1],d.getuid(),&peer) && peer.pid==getpid() &&
+        !seat.peer(pair[1],0,&peer) && !seat.peer(pair[0],d.getuid()+1,&peer)
+}
+fn cancellation() -> bool {
+    var pair: [2]i32
+    if ch.socketpair(1,seat.FLAGS,0,&pair[0])!=0 { return false }
+    defer os_close(pair[0] as i64)
+    let quiet = seat.quiet(pair[0])
+    let revoked = ch.tell(pair[1],'L') && !seat.quiet(pair[0])
+    os_close(pair[1] as i64)
+    var b: u8
+    let born = h.now()
+    return quiet && revoked && ch.recv(pair[0],&b,1,0x60)==1 && b=='L' &&
+        !seat.quiet(pair[0]) && !seat.quiet(-1) && !seat.within(-1,200) &&
+        !seat.within(born+5000,200) && !seat.within(born-200,200)
+}
+fn session_identity() -> bool {
+    var s: seat.Session
+    return seat.address(&s,"42") && s.address.family==1 &&
+        str_equal(&s.address.path[0],"/run/lopix-keyring/session-42") &&
+        !seat.address(&s,"") && !seat.address(&s,"../42") &&
+        !seat.address(&s,"42/next") && !seat.address(&s,"42 ") &&
+        !seat.address(&s,"12345678901234567890123456789012")
+}
 fn main() -> i64 {
     var home: [256]u8
     if !env_has("LOPIX_KEYRING_TEST") || !env_has("DBUS_SESSION_BUS_ADDRESS") || env_has("DISPLAY") ||
@@ -188,6 +307,14 @@ fn main() -> i64 {
        d.getuid()==0 || !p.protect_process() || !fs_exists("/suite/login") { return 2 }
     let _ = env_unset("LD_PRELOAD")
     if !initialize() { return 3 }
+    test_expect(session_identity(),"bound the logind ID before forming the runtime socket path")
+    test_expect(peer_identity(),"distinguish a user-created pair from the privileged relay")
+    test_expect(cancellation(),"cancel on pending lock, closed channel or expired delivery")
+    test_expect(!seat.directory("/tmp/home"),"reject user-owned rendezvous directories")
+    test_expect(binding(),"require matching process, account, lifetime and unused input")
+    test_expect(overlapping(),"keep overlapping PAM handles independent across repeated authentication and opening")
+    test_expect(retire_control(true),"close the retained control channel during logout")
+    test_expect(retire_control(false),"release the retained control channel on PAM teardown alone")
     test_expect(check_frames(),"accept only a valid, unused current offer")
     for mode in ["ok" as *const u8,"denied","account","passwordless","wrong","missing","expired","logout","uninstalled"] {
         test_expect(transaction(mode),mode)

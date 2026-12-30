@@ -1,0 +1,99 @@
+// Debian's enrolled binaries. Never resolve these through PATH, the PAM
+// environment, the caller's name or the contents of the user's home.
+import keyring.disk as d
+import std.mem
+
+const GREETD = "/usr/sbin/greetd"
+const HELPER = "/usr/lib/lopix/lopix-keyring-login"
+const DAEMON = "/usr/lib/lopix/lopix-keyring"
+const SESSION = "/usr/lib/lopix/lopix-session"
+const FIELDS = 0x10bu32 // type, mode, uid, inode
+
+fn trusted(path: *const u8, directory: bool, info: *d.Info) -> bool {
+    if d.statx(-100,path,0x100,FIELDS,info)!=0 || (info.mask & FIELDS)!=FIELDS ||
+       info.uid!=0 || (info.mode & 0x0c12)!=0 { return false } // no set-id or untrusted writes
+    if directory { return (info.mode & 0xf000)==0x4000 }
+    return (info.mode & 0xf100)==0x8100
+}
+fn installed(path: *const u8) -> bool {
+    var info: d.Info
+    if path==null || !trusted("/usr",true,&info) { return false }
+    if str_equal(path,GREETD) {
+        if !trusted("/usr/sbin",true,&info) { return false }
+    } else if (!str_equal(path,HELPER) && !str_equal(path,DAEMON) && !str_equal(path,SESSION)) ||
+              !trusted("/usr/lib",true,&info) || !trusted("/usr/lib/lopix",true,&info) { return false }
+    return trusted(path,false,&info)
+}
+// Compare the kernel's live image to the enrolled inode. Callers must also
+// bind the PID to a live peer throughout the check.
+fn executable(pid: i32, path: *const u8) -> bool {
+    if pid<=1 || !installed(path) { return false }
+    var buf: [32]u8
+    var i = 27
+    mem_copy_bytes(&buf[i],"/exe",5)
+    var n = pid
+    while n>0 {
+        i -= 1
+        buf[i] = (48+n%10) as u8
+        n /= 10
+    }
+    i -= 6
+    mem_copy_bytes(&buf[i],"/proc/",6)
+    var image: d.Info
+    var file: d.Info
+    return d.statx(-100,&buf[i],0,FIELDS,&image)==0 && (image.mask & FIELDS)==FIELDS &&
+        trusted(path,false,&file) && image.ino==file.ino && image.device_major==file.device_major &&
+        image.device_minor==file.device_minor
+}
+
+struct Entry {
+    name: *const u8, password: *const u8, uid: u32, gid: u32,
+    comment: *const u8, home: *const u8, shell: *const u8
+}
+struct Account { uid: u32, gid: u32, name: [256]u8 }
+extern "libc.so.6" fn fopen(path: *const u8, mode: *const u8) -> *void
+extern "libc.so.6" fn fclose(stream: *void) -> i32
+extern "libc.so.6" fn feof(stream: *void) -> i32
+extern "libc.so.6" fn fgetpwent_r(stream: *void, entry: *Entry, buf: *u8, size: u64, out: **Entry) -> i32
+extern "libc.so.6" fn getpwnam_r(name: *const u8, entry: *Entry, buf: *u8, size: u64, out: **Entry) -> i32
+
+fn canonical(e: *const Entry) -> bool {
+    if e.uid<1000 || e.uid>59999 || e.gid==0 || e.name==null || e.home==null { return false }
+    let n = str_len(e.name)
+    if n==0 || n>255 || e.name[0]=='.' || str_len(e.home)!=6+n ||
+       mem_cmp_bytes(e.home,"/home/",6)!=0 || !str_equal(&e.home[6],e.name) { return false }
+    for i in 0..n { if e.name[i]=='/' || e.name[i]<=32 { return false } }
+    return true
+}
+// Restrict enrollment to one unambiguous local passwd entry. Compare the
+// login manager's name lookup too, so an NSS remapping fails closed.
+fn local(uid: u32, account: *Account) -> bool {
+    if uid<1000 || uid>59999 { return false }
+    let file = fopen("/etc/passwd","re")
+    if file==null { return false }
+    defer fclose(file)
+    var e: Entry
+    var result: *Entry
+    var buf: [16384]u8
+    var found = false
+    while fgetpwent_r(file,&e,&buf[0],16384,&result)==0 && result!=null {
+        if e.uid!=uid { continue }
+        if found || !canonical(&e) { return false }
+        account.uid = uid
+        account.gid = e.gid
+        mem_copy_bytes(&account.name[0],e.name,str_len(e.name)+1)
+        found = true
+    }
+    return found && feof(file)!=0 &&
+        getpwnam_r(&account.name[0],&e,&buf[0],16384,&result)==0 && result!=null &&
+        canonical(&e) && e.uid==uid && e.gid==account.gid && str_equal(&account.name[0],e.name)
+}
+fn uid_for(name: *const u8) -> u32 {
+    var e: Entry
+    var result: *Entry
+    var buf: [16384]u8
+    var account: Account
+    if name==null || name[0]==0 || getpwnam_r(name,&e,&buf[0],16384,&result)!=0 ||
+       result==null || !local(e.uid,&account) || !str_equal(name,&account.name[0]) { return 0 }
+    return account.uid
+}

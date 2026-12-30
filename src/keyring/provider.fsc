@@ -11,12 +11,13 @@ import keyring.wire as w
 import keyring.events as events
 import keyring.sessions as ss
 import keyring.prompts as prompts
+import login.receiver as login
 import lopix.service.bus as sd
 import std.env
 import std.os
 import std.mem
 
-struct Provider { vault: st.Vault, memory: st.Vault, pool: *ss.Pool, prompt: prompts.Request, bus: *void, lost: bool, resident: []u8 }
+struct Provider { vault: st.Vault, memory: st.Vault, pool: *ss.Pool, prompt: prompts.Request, bus: *void, lost: bool, resident: []u8, initial: bool }
 extern "libsystemd.so.0" fn sd_bus_flush(bus: *void) -> i32
 extern "libc.so.6" fn close_range(first: u32, last: u32, flags: i32) -> i32
 extern "libsystemd.so.0" fn sd_bus_get_unique_name(bus: *void, name: **const u8) -> i32
@@ -72,6 +73,7 @@ fn locked(a: *Provider, group: i64) {
     events.group_change(a.bus,idx.collection(idx.group(st.data(&a.vault),group),&path),false)
 }
 fn switch_lock(a: *Provider, m: *void, r: *void, unlock: bool) -> *const u8 {
+    a.initial = false
     if !w.enter(m,'a',"o") { return w.INVALID }
     var targets: [idx.MAX_LOOKUPS]*const u8
     var refs: [idx.MAX_LOOKUPS]idx.Find
@@ -237,7 +239,16 @@ fn handle(a: *Provider, m: *void) -> bool {
 fn lifecycle(a: *Provider) -> bool {
     var op: u8
     if ch.recv(0,&op,1,0x60)!=1 { return false }
-    if op=='A' { a.prompt.allowed = true }
+    let first = a.initial
+    a.initial = false
+    if op=='A' {
+        // Only the very first permission may consume the short-lived login
+        // offer. A lock, suspension, or later 'A' can never try it again.
+        if first && !a.prompt.active && login.claim(&a.vault) {
+            manage.announce(&a.vault,a.bus,0)
+        }
+        a.prompt.allowed = true
+    }
     else if op=='L' || op=='S' {
         a.prompt.allowed = false
         prompts.cancel(&a.prompt,&a.vault,a.bus)
@@ -261,6 +272,7 @@ fn acquire(a: *Provider, program: *const u8) -> i64 {
     if !st.open(&a.vault) || !st.open_session(&a.memory) || sd.sd_bus_open_user(&a.bus)<0 { return 3 }
     if w.sd_bus_add_match(a.bus,null,"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus'",owner_change,a)<0 ||
        w.sd_bus_request_name(a.bus,w.SERVICE,0)<=0 { return 4 }
+    a.initial = true
     if !ch.tell(0,'R') { return 5 }
     return 0
 }

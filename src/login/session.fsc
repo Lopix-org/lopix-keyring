@@ -1,0 +1,94 @@
+// The socket name comes from logind's mapping of this process, never PAM
+// variables, the greeter's environment, or a client-supplied session ID.
+import keyring.channel as ch
+import keyring.disk as d
+import login.handoff as h
+import std.dynlib
+import std.mem
+
+const DIRECTORY = "/run/lopix-keyring"
+const PREFIX = "/run/lopix-keyring/session-"
+const FLAGS = 0x80805 // SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC
+struct Address { family: u16, path: [108]u8 }
+struct Session { name: [32]u8, uid: u32, address: Address, release: extern fn(*void) }
+extern "libsystemd.so.0" fn sd_pid_get_session(pid: i32, session: **u8) -> i32
+extern "libsystemd.so.0" fn sd_session_is_active(id: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_session_is_remote(id: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_session_get_uid(id: *const u8, uid: *u32) -> i32
+extern "libsystemd.so.0" fn sd_session_get_vt(id: *const u8, vt: *u32) -> i32
+extern "libsystemd.so.0" fn sd_session_get_seat(id: *const u8, seat: **u8) -> i32
+extern "libsystemd.so.0" fn sd_session_get_class(id: *const u8, class: **u8) -> i32
+extern "libsystemd.so.0" fn sd_session_get_service(id: *const u8, service: **u8) -> i32
+extern "libc.so.6" fn socket(domain: i32, kind: i32, proto: i32) -> i32
+
+fn address(s: *Session, name: *const u8) -> bool {
+    let n = str_len(name)
+    let offset = str_len(PREFIX)
+    if n<1 || n>=32 || offset+n>=108 { return false }
+    for i in 0..n {
+        let c = name[i]
+        if c<'0' || c>'9' { return false }
+    }
+    mem_copy_bytes(&s.name[0],name,n+1)
+    s.address.family = 1
+    mem_copy_bytes(&s.address.path[0],PREFIX,offset)
+    mem_copy_bytes(&s.address.path[offset],name,n+1)
+    return true
+}
+fn member(s: *const Session, pid: i32) -> bool {
+    var name: *u8
+    if pid<=1 || sd_pid_get_session(pid,&name)<0 || name==null { return false }
+    defer s.release(name)
+    return str_equal(&s.name[0],name)
+}
+fn active(s: *const Session) -> bool {
+    let name = &s.name[0]
+    var owner: u32
+    var vt: u32
+    var service: *u8
+    var seat: *u8
+    var class: *u8
+    if sd_session_get_service(name,&service)<0 || service==null { return false }
+    defer s.release(service)
+    if !str_equal(service,"greetd") || sd_session_get_seat(name,&seat)<0 || seat==null { return false }
+    defer s.release(seat)
+    if !str_equal(seat,"seat0") || sd_session_get_class(name,&class)<0 || class==null { return false }
+    defer s.release(class)
+    return str_equal(class,"user") && sd_session_get_vt(name,&vt)==0 && vt==1 &&
+        sd_session_get_uid(name,&owner)==0 && owner==s.uid &&
+        sd_session_is_remote(name)==0 && sd_session_is_active(name)>0
+}
+fn identify(s: *Session, uid: u32) -> bool {
+    // sd-login allocates its returned strings inside libsystemd. Use
+    // the foreign libc deallocator, as in Lopix Server's layout loader.
+    // FicshScript's built-in free contract only tracks local allocations.
+    let release = dynlib_sym(dynlib_self(),"free")
+    if release==null { return false }
+    s.release = release as extern fn(*void)
+    var name: *u8
+    if uid<1000 || uid>59999 || sd_pid_get_session(0,&name)<0 || name==null { return false }
+    defer s.release(name)
+    s.uid = uid
+    return address(s,name) && active(s)
+}
+fn directory(path: *const u8) -> bool {
+    var st: d.Info
+    return d.statx(-100,path,0x100,0xb,&st)==0 && (st.mask & 0xb)==0xb &&
+        st.uid==0 && (st.mode & 0xffd2)==0x41c0
+}
+fn trusted() -> bool { return directory("/run") && directory(DIRECTORY) }
+fn peer(fd: i32, uid: u32, info: *h.Peer) -> bool {
+    var n = sizeof(h.Peer) as u32
+    return ch.local(fd) && ch.getsockopt(fd,1,17,info,&n)==0 && n==sizeof(h.Peer) as u32 &&
+        info.uid==uid && info.pid>1
+}
+// Any queued directive, disconnect, pidfd exit or poll error cancels
+// delivery. Do not interpret an interrupted poll as a quiet channel.
+fn quiet(fd: i32) -> bool {
+    var watch = ch.Poll { fd:fd,events:1 }
+    return fd>=0 && ch.poll(&watch,1,0)==0
+}
+fn within(born: i64, ms: i64) -> bool {
+    let now = h.now()
+    return born>=0 && now>=born && now-born<ms
+}

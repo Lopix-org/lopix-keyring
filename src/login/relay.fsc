@@ -1,0 +1,113 @@
+// Optional greetd session helper. The only channel on entry is fd 0,
+// inherited from the privileged PAM worker. No password passes through it.
+import keyring.channel as ch
+import keyring.disk as d
+import keyring.format as f
+import keyring.protection as p
+import login.handoff as h
+import login.identity as id
+import login.reader as reader
+import login.session as seat
+import std.os
+import std.net
+
+const LIFETIME_MS = 8000
+struct Manager { session: seat.Session, leader: i32, pidfd: i32, born: i64 }
+extern "libsystemd.so.0" fn sd_session_get_leader(id: *const u8, pid: *i32) -> i32
+extern "libc.so.6" fn umask(mask: u32) -> u32
+extern "libc.so.6" fn bind(fd: i32, address: *const seat.Address, len: u32) -> i32
+extern "libc.so.6" fn chown(path: *const u8, uid: u32, gid: u32) -> i32
+extern "libc.so.6" fn listen(fd: i32, backlog: i32) -> i32
+extern "libc.so.6" fn accept4(fd: i32, addr: *void, n: *u32, flags: i32) -> i32
+
+// SO_PEERPIDFD refers to the kernel credentials at connect time. Holding
+// and polling this pidfd around numeric PID lookups rejects PID reuse.
+fn pin(fd: i32) -> i32 {
+    var n = 4u32
+    var ref: i32
+    if ch.getsockopt(fd,1,77,&ref,&n)!=0 || n!=4 { return -1 }
+    return ref
+}
+fn valid(m: *const Manager) -> bool {
+    var leader: i32
+    return seat.active(&m.session) && sd_session_get_leader(&m.session.name[0],&leader)==0 &&
+        leader==m.leader && seat.member(&m.session,leader) &&
+        id.executable(leader,id.GREETD) && seat.quiet(m.pidfd) &&
+        seat.quiet(0) && seat.within(m.born,LIFETIME_MS)
+}
+// Always give revocation priority over client traffic. A second request,
+// a closed control channel or a dead transaction leader ends the offer.
+fn wait(m: *const Manager, fd: i32, bound: i32) -> bool {
+    var poll: [3]ch.Poll
+    poll[0] = ch.Poll {fd:0,events:1}
+    poll[1] = ch.Poll {fd:m.pidfd,events:1}
+    poll[2] = ch.Poll {fd:fd,events:1}
+    // Short polls also notice lost seat access and time spent suspended
+    // when neither process sends a message.
+    let deadline = h.now()+bound as i64
+    loop {
+        let remain = deadline-h.now()
+        if remain<=0 { return false }
+        var ms = 250i32
+        if remain<250 { ms = remain as i32 }
+        let n = ch.poll(&poll[0],3,ms)
+        if n<0 || poll[0].revents!=0 || poll[1].revents!=0 || !valid(m) { return false }
+        if n>0 { return poll[2].revents==1 && h.now()<deadline }
+    }
+}
+fn offer(m: *const Manager) -> bool {
+    let s = &m.session
+    var prefix: [h.PREFIX]u8
+    if !reader.read(s.uid,prefix[..]) || !valid(m) || !seat.directory("/run") { return false }
+    // Bind before returning the wrapper, so the provider cannot race the
+    // listener on a fast login. Never unlink or replace a pre-existing path.
+    let _ = umask(0)
+    if d.mkdirat(-100,seat.DIRECTORY,0x1c9)!=0 && d.__errno_location()[0]!=17 { return false }
+    if !seat.trusted() { return false }
+    let fd = seat.socket(1,seat.FLAGS,0)
+    if fd<0 { return false }
+    defer net_close(fd as i64)
+    let _ = umask(0x7f)
+    if bind(fd,&s.address,sizeof(seat.Address) as u32)!=0 { return false }
+    let path = &s.address.path[0]
+    defer d.unlinkat(-100,path,0)
+    if chown(path,s.uid,~0u32)!=0 || listen(fd,1)!=0 { return false }
+    var frame = p.reserve(h.SIZE)
+    defer p.release(&frame)
+    if frame.len!=h.SIZE || ch.send(0,&prefix[0],h.PREFIX,0x4040)!=h.PREFIX ||
+       !ch.ready(0,3000) || ch.recv(0,frame.ptr,h.SIZE,0x60)!=h.SIZE ||
+       !f.same(frame[..h.PREFIX],prefix[..]) || !valid(m) { return false }
+    if !wait(m,fd,LIFETIME_MS) { return false }
+    let client = accept4(fd,null,null,0x80800)
+    if client<0 { return false }
+    defer os_close(client as i64)
+    var peer: h.Peer
+    if !seat.peer(client,s.uid,&peer) { return false }
+    let ref = pin(client)
+    if ref<0 { return false }
+    defer os_close(ref as i64)
+    var request: u8
+    return wait(m,client,250) && ch.recv(client,&request,1,0x60)==1 && request=='K' &&
+        seat.member(s,peer.pid) && id.executable(peer.pid,id.DAEMON) &&
+        valid(m) && seat.quiet(ref) && seat.quiet(client) &&
+        ch.send(client,frame.ptr,h.SIZE,0x4040)==h.SIZE
+}
+fn main() -> i64 {
+    var parent: h.Peer
+    if d.getuid()!=0 || d.geteuid()!=0 || !p.protect_process() ||
+       !id.executable(reader.getpid(),id.HELPER) || !seat.peer(0,0,&parent) ||
+       h.getppid()!=parent.pid || !id.executable(parent.pid,id.GREETD) { return 1 }
+    var m = Manager { pidfd:pin(0), leader:parent.pid, born:h.now() }
+    if m.pidfd<0 { return 1 }
+    defer os_close(m.pidfd as i64)
+    var uid: u32
+    if m.born<0 || !ch.ready(0,1000) || ch.recv(0,&uid as *u8,4,0x60)!=4 ||
+       !seat.identify(&m.session,uid) || !valid(&m) { return 1 }
+    // Reap the short-lived spawn in PAM. The relay itself is reaped by
+    // the system subreaper and exits on control EOF or the leader's death.
+    let child = reader.fork()
+    if child<0 { return 1 }
+    if child>0 { return 0 }
+    if !offer(&m) { return 1 }
+    return 0
+}

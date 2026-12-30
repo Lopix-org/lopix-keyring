@@ -1,0 +1,115 @@
+// Optional Linux-PAM hooks for Debian 13 greetd. This module neither
+// authenticates accounts nor starts conversations. The normal password
+// stack runs first. The session hook must follow account checks and
+// pam_systemd. All entry points preserve the manager's login decision.
+import login.transaction as t
+import login.handoff as h
+import login.identity as id
+import keyring.disk as d
+import keyring.channel as ch
+import keyring.dialog as child
+import keyring.protection as p
+import std.mem
+import std.os
+
+const SERVICE = 1i32
+const USER = 2i32
+const RHOST = 4i32
+const AUTHTOK = 6i32
+const DELETE_CRED = 4i32
+const RECORD_MS = 1000i32
+extern "libc.so.6" fn strnlen(text: *const u8, bound: u64) -> u64
+
+fn local_name(pam: *void, flags: i32, argc: i32) -> *const u8 {
+    var service: *const u8
+    var remote: *const u8
+    var name: *const u8
+    if flags!=0 || argc!=0 || d.getuid()!=0 || d.geteuid()!=0 ||
+       t.pam_get_item(pam,SERVICE,&service)!=0 || service==null || !str_equal(service,"greetd") ||
+       t.pam_get_item(pam,RHOST,&remote)!=0 || (remote!=null && remote[0]!=0) ||
+       !id.executable(t.getpid(),id.GREETD) || !id.installed(id.HELPER) ||
+       !id.installed(id.DAEMON) || !id.installed(id.SESSION) ||
+       t.pam_get_item(pam,USER,&name)!=0 || name==null || name[0]==0 ||
+       strnlen(name,(t.MAX_NAME+1) as u64)>t.MAX_NAME as u64 { return null }
+    return name
+}
+
+@export
+fn pam_sm_authenticate(pam: *void, flags: i32, argc: i32, argv: **const u8) -> i32 {
+    t.discard(pam)
+    let name = local_name(pam,flags,argc)
+    if name==null { return t.IGNORE }
+    let uid = id.uid_for(name)
+    var pass: *const u8
+    if uid!=0 && t.pam_get_item(pam,AUTHTOK,&pass)==0 && pass!=null {
+        // Linux-PAM owns the item. Never modify or free it, or call
+        // pam_get_authtok, which could prompt when the item is absent.
+        let n = strnlen(pass,(t.MAX_PASS+1) as u64) as i64
+        if n>0 && n<=t.MAX_PASS { t.save(pam,uid,name[0..str_len(name)],pass[0..n]) }
+    }
+    return t.IGNORE
+}
+
+@export
+fn pam_sm_setcred(pam: *void, flags: i32, argc: i32, argv: **const u8) -> i32 {
+    if (flags & DELETE_CRED)!=0 { t.discard(pam) }
+    return t.IGNORE
+}
+
+// glibc x86-64. Use the installed absolute path and an empty environment.
+// Descriptor zero is the private control channel. Never pass through a
+// controlling terminal, inherited manager descriptor or PAM environment.
+extern "libc.so.6" fn pidfd_spawn(fd: *i32, path: *const u8, actions: *const child.Actions, attr: *const void,
+    argv: *const *const u8, envp: *const *const u8) -> i32
+fn start(c: *t.Launcher) -> bool {
+    var actions: child.Actions
+    if child.posix_spawn_file_actions_init(&actions)!=0 { return false }
+    defer child.posix_spawn_file_actions_destroy(&actions)
+    var pair: [2]i32
+    if ch.socketpair(1,0x80005,0,&pair[0])!=0 { return false } // CLOEXEC | SEQPACKET
+    defer os_close(pair[1] as i64)
+    defer { if c.fd<0 { os_close(pair[0] as i64) } }
+    if pair[0]<=2 || pair[1]<=2 ||
+       child.posix_spawn_file_actions_adddup2(&actions,pair[1],0)!=0 ||
+       child.posix_spawn_file_actions_addopen(&actions,1,"/dev/null",1,0)!=0 ||
+       child.posix_spawn_file_actions_adddup2(&actions,1,2)!=0 ||
+       child.posix_spawn_file_actions_addclosefrom_np(&actions,3)!=0 { return false }
+    let argv = [id.HELPER as *const u8,null as *const u8]
+    let env = [null as *const u8]
+    var pidfd: i32
+    if pidfd_spawn(&pidfd,id.HELPER,&actions,null,&argv[0],&env[0])!=0 { return false }
+    c.pidfd = pidfd
+    c.fd = pair[0]
+    return true
+}
+
+fn deliver(s: *t.State) -> bool {
+    var frame = p.reserve(h.SIZE)
+    defer p.release(&frame)
+    if frame.len!=h.SIZE || !start(&s.relay) { return false }
+    let fd = s.relay.fd
+    if ch.send(fd,&s.uid as *const u8,4,0x4040)!=4 ||
+       !ch.ready(fd,RECORD_MS) || ch.recv(fd,frame.ptr,h.PREFIX,0x60)!=h.PREFIX ||
+       !t.current(s,s.uid,&s.name[0]) || !h.unwrap(s.pass[..s.length],frame) { return false }
+    t.forget(s)
+    t.reap(s)
+    if s.relay.pidfd>2 { return false }
+    // The helper receives a checked wrapper and one authenticated key.
+    // The password and its derived wrapping key have already been wiped.
+    return ch.send(fd,frame.ptr,h.SIZE,0x4040)==h.SIZE
+}
+
+@export
+fn pam_sm_open_session(pam: *void, flags: i32, argc: i32, argv: **const u8) -> i32 {
+    let s = t.pending(pam)
+    if s==null { return t.IGNORE }
+    let name = local_name(pam,flags,argc)
+    if name==null || !t.current(s,id.uid_for(name),name) || !deliver(s) { t.discard(pam) }
+    return t.IGNORE
+}
+
+@export
+fn pam_sm_close_session(pam: *void, flags: i32, argc: i32, argv: **const u8) -> i32 {
+    t.discard(pam)
+    return t.IGNORE
+}

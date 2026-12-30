@@ -48,29 +48,44 @@ $(OUT):
 	mkdir -p $@
 $(OUT)/provider: src/main.fsc $(MODS) $(LIBS)/ready | $(OUT)
 	$(COMPILE) $< -o $@
-$(OUT)/lopix-keyring: src/daemon.fsc $(MODS) $(LIBS)/ready | $(OUT)
+$(OUT)/lopix-keyring: src/daemon.fsc $(MODS) $(LOGIN_MODS) $(LIBS)/ready | $(OUT)
 	$(COMPILE) $< -o $@
 $(OUT)/transfer: $(LIBS)/ready | $(OUT)
 	$(COMPILE) $(LIBS)/tests/service/transfer.fsc -o $@
 $(OUT)/pam_probe.so: tests/pam_probe.fsc Makefile | $(OUT)
 	$(FICSHC) -I $(FICSH_ROOT) $(FLAGS) --shared $< -o $@
+# Opt-in Debian 13 package inputs. Never install the private test binaries
+# in the parent directory. Keep the default provider independent of PAM.
+.PHONY: login-package
+$(OUT)/greetd:
+	mkdir -p $@
+$(OUT)/greetd/pam_lopix_keyring.so: src/login/pam.fsc $(LOGIN_MODS) $(MODS) $(LIBS)/ready | $(OUT)/greetd
+	$(COMPILE) --shared $< -o $@
+$(OUT)/greetd/lopix-keyring-login: src/login/relay.fsc $(LOGIN_MODS) $(MODS) $(LIBS)/ready | $(OUT)/greetd
+	$(COMPILE) $< -o $@
+login-package: $(OUT)/greetd/pam_lopix_keyring.so $(OUT)/greetd/lopix-keyring-login
+	@for program in $^; do \
+		imports=$$(readelf -d $$program | sed -n 's/.*Shared library: \[\(libcrypto\.so\.[^]]*\|libssl\.so[^]]*\|libsodium\.so[^]]*\)\].*/\1/p'); \
+		case "$$program" in *.so) want=libcrypto.so.$(CRYPTO_ABI) ;; *) want="" ;; esac; \
+		test "$$imports" = "$$want" || { echo "Unexpected crypto import in $$program"; exit 1; }; \
+	done
 # Login test fixtures are never part of 'all' or an installation target.
 .PHONY: login login-test
-$(OUT)/pam_lopix_keyring.so: tests/login_module.fsc $(LOGIN_MODS) $(MODS) $(LIBS)/ready | $(OUT)
+$(OUT)/pam_lopix_fixture.so: tests/login_module.fsc $(LOGIN_MODS) $(MODS) $(LIBS)/ready | $(OUT)
 	$(COMPILE) --shared $< -o $@
 $(OUT)/login_auth.so: tests/login_auth.fsc $(LIBS)/ready | $(OUT)
 	$(COMPILE) --shared $< -o $@
-$(OUT)/lopix-keyring-login: tests/login_helper.fsc $(LOGIN_MODS) $(MODS) $(LIBS)/ready | $(OUT)
+$(OUT)/fixture-relay: tests/login_helper.fsc $(LOGIN_MODS) $(MODS) $(LIBS)/ready | $(OUT)
 	$(COMPILE) $< -o $@
 $(OUT)/login $(OUT)/login_provider: $(LOGIN_MODS)
-login: $(OUT)/pam_lopix_keyring.so $(OUT)/login_auth.so $(OUT)/lopix-keyring-login $(OUT)/login_provider $(OUT)/login
-	printf '%s\n' 'auth required /suite/login_auth.so' 'auth optional /suite/pam_lopix_keyring.so' \
+login: $(OUT)/pam_lopix_fixture.so $(OUT)/login_auth.so $(OUT)/fixture-relay $(OUT)/login_provider $(OUT)/login
+	printf '%s\n' 'auth required /suite/login_auth.so' 'auth optional /suite/pam_lopix_fixture.so' \
 	 'account required /suite/login_auth.so' 'session required /suite/login_auth.so' \
-	 'session optional /suite/pam_lopix_keyring.so' >$(OUT)/lopix-fixture
-	sed '/pam_lopix_keyring/d' $(OUT)/lopix-fixture >$(OUT)/lopix-no-plugin
+	 'session optional /suite/pam_lopix_fixture.so' >$(OUT)/lopix-fixture
+	sed '/pam_lopix_fixture/d' $(OUT)/lopix-fixture >$(OUT)/lopix-no-plugin
 login-test: login
 	$(PRIVATE) dbus-run-session -- /suite/login
-$(OUT)/%: tests/%.fsc $(MODS) $(LIBS)/ready | $(OUT)
+$(OUT)/%: tests/%.fsc $(MODS) $(LOGIN_MODS) $(LIBS)/ready | $(OUT)
 	$(COMPILE) $< -o $@
 transfer: $(OUT)/transfer
 	$(PRIVATE) /suite/transfer
@@ -82,7 +97,7 @@ integration: $(OUT)/provider $(OUT)/suite
 .PHONY: native
 $(OUT)/native: $(LIBS)/ready | $(OUT)
 	$(COMPILE) $(LIBS)/tests/service/secrets.fsc -o $@
-$(OUT)/harness: tests/harness.fsc tests/collections.fsc $(MODS) $(LIBS)/ready | $(OUT)
+$(OUT)/harness: tests/harness.fsc tests/collections.fsc $(LOGIN_MODS) $(MODS) $(LIBS)/ready | $(OUT)
 	$(COMPILE) -I tests $< -o $@
 BUS_PROGRAMS = $(OUT)/isolated $(OUT)/harness $(OUT)/prompt
 native: $(BUS_PROGRAMS) $(OUT)/native $(OUT)/restart
@@ -106,7 +121,7 @@ abi: $(OUT)/provider $(OUT)/vault $(OUT)/transfer $(OUT)/lopix-keyring
 vault: $(OUT)/vault
 	$(PRIVATE) /suite/vault
 	ulimit -l 0 && $(PRIVATE) /suite/vault no-lock
-test: abi transfer pam integration vault native persistent recovery collections
+test: abi transfer pam integration vault native persistent recovery collections login-test
 matrix:
 	$(MAKE) test MEMORY=fast CRYPTO_ABI=3
 	$(MAKE) test MEMORY=strict CRYPTO_ABI=3

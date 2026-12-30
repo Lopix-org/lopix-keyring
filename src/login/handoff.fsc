@@ -1,7 +1,6 @@
-// K5 private integration candidate. These functions accept only pre-opened
-// descriptors. There is no IPC listener or user-supplied peer address.
-// The launcher is responsible for enrolling the service, authenticating
-// both executables and the graphical session, and passing the exact FDs.
+// Shared login wrapper validation and single-use candidate acceptance.
+// The private harness below uses inherited pairs. The greetd relay checks
+// the installed binaries and logind identity at the production boundary.
 import keyring.channel as ch
 import keyring.disk as d
 import keyring.format as f
@@ -42,18 +41,29 @@ fn record(fd: i32, b: []u8) -> bool {
         if k<=0 { return false }
         pos += k
     }
+    return validate(b,n) && d.inspect(fd,false)==n
+}
+fn validate(b: []const u8, n: i64) -> bool {
+    if b.len!=PREFIX || n<PREFIX+8+f.MAC || n>f.MAX_FILE { return false }
     let g = b[f.HEADER..]
     return f.same(b[..8],f.MAGIC[..]) && f.word(b,8)==1 && f.word(b,12)==n &&
         f.word(b,36)>0 && f.word(b,36)<=f.MAX_GROUPS && f.profile(g) &&
         f.word(g,132)>0 && f.word(g,132)<=f.word(b,32) && f.word(g,136)<=f.MAX_META &&
         f.word(g,140)<=f.MAX_ITEMS && f.word(g,0)>=f.GROUP+f.MAC+8 &&
-        f.word(g,0)<=n-f.HEADER && d.inspect(fd,false)==n
+        f.word(g,0)<=n-f.HEADER
 }
 // Run only in the session-open callback after account checks. The input
 // never crosses the socket. The caller wipes its own buffer before returning.
 fn prepare(fd: i32, pass: []const u8, frame: []u8) -> bool {
     ssl.wipe(frame)
-    if frame.len!=SIZE || !record(fd,frame[..PREFIX]) { return false }
+    return frame.len==SIZE && record(fd,frame[..PREFIX]) && unwrap(pass,frame)
+}
+fn unwrap(pass: []const u8, frame: []u8) -> bool {
+    if frame.len!=SIZE { return false }
+    ssl.wipe(frame[PREFIX..])
+    // Do not trust a record sent by the user-side reader, even after it
+    // checked the actual on-disk size. Recheck every bound and cost here.
+    if !validate(frame[..PREFIX],f.word(frame,12)) { return false }
     let g = frame[f.HEADER..PREFIX]
     var wrapping = p.reserve(32)
     defer p.release(&wrapping)

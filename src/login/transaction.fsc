@@ -1,60 +1,133 @@
-// Linux-PAM transaction state. The module never prompts, authenticates,
-// changes a password, or changes process-wide login manager settings.
+// One private mapping per PAM handle. The password exists only between
+// authentication and the first attempt to open this same login session.
 import keyring.protection as p
 import keyring.channel as ch
-import keyring.format as f
+import keyring.disk as disk
 import login.handoff as h
 import lopix.service.secret_crypto as ssl
 import std.mem
+import std.os
 
 const IGNORE = 25i32
-const LABEL = "lopix-keyring.private-transaction.v1"
-const CAP = 4100
+const LABEL = "lopix-keyring.login.v1"
+const MAX_PASS = 4096
+const MAX_NAME = 255
+const MAX_AGE_MS = 30000
+struct Launcher { pidfd: i32, fd: i32 }
+struct State {
+    owner: i32, uid: u32, born: i64, name: [MAX_NAME+1]u8,
+    length: i64, pass: [MAX_PASS]u8, relay: Launcher
+}
+extern "libc.so.6" fn getpid() -> i32
 extern "libpam.so.0" fn pam_set_data(pam: *void, name: *const u8, data: *void,
     cleanup: fn(*void,*void,i32)) -> i32
 extern "libpam.so.0" fn pam_get_data(pam: *void, name: *const u8, data: **void) -> i32
 extern "libpam.so.0" fn pam_get_item(pam: *void, item: i32, data: **const u8) -> i32
 
+fn forget(s: *State) {
+    ssl.wipe(s.pass[..])
+    s.length = 0
+}
+extern "libc.so.6" fn pidfd_send_signal(fd: i32, sig: i32, info: *void, flags: u32) -> i32
+extern "libc.so.6" fn waitid(kind: i32, id: u32, info: *void, flags: i32) -> i32
+
+// A pidfd names only our bootstrap process, never a reused numeric PID.
+// Reap its exit notification by that same handle. No process-wide signal
+// disposition or wait for unrelated children in the PAM application.
+fn collected(fd: i32, ms: i32) -> bool {
+    if !ch.ready(fd,ms) { return false }
+    var info: [16]u64 // glibc x86-64 siginfo_t, si_pid at offset 16
+    let rc = waitid(3,fd as u32,&info[0],5) // P_PIDFD, WEXITED | WNOHANG
+    if rc<0 { return disk.__errno_location()[0]==10 } // ECHILD, already reaped
+    return (info[2] as u32)>0
+}
+fn reap(s: *State) {
+    let fd = s.relay.pidfd
+    if s.owner!=getpid() || fd<=2 { return }
+    // The relay forks before reading the home. Its launcher should have
+    // exited before the wrapper arrives. Stop a delayed launcher and keep
+    // the handle for session cleanup if termination is still outstanding.
+    if !collected(fd,10) {
+        pidfd_send_signal(fd,9,null,0)
+        if !collected(fd,40) { return }
+    }
+    os_close(fd as i64)
+    s.relay.pidfd = -1
+}
+fn finish(s: *State) {
+    forget(s)
+    if s.owner==getpid() && s.relay.fd>2 {
+        os_close(s.relay.fd as i64)
+        s.relay.fd = -1
+    }
+    reap(s)
+}
 fn clear(pam: *void, data: *void, status: i32) {
     if data==null { return }
+    let s = data as *State
+    finish(s)
+    // Only pam_end can retire a still-pending handle. This is the last
+    // action of the enrolled greetd worker before it exits. The system
+    // subreaper takes over a child still in uninterruptible kernel sleep.
+    if s.owner==getpid() && s.relay.pidfd>2 { os_close(s.relay.pidfd as i64) }
     let ptr = data as *u8
-    var bytes = ptr[0..CAP]
+    var bytes = ptr[0..sizeof(State)]
     p.release(&bytes)
 }
-fn pending(pam: *void) -> *u8 {
+fn pending(pam: *void) -> *State {
     var data: *void
     if pam_get_data(pam,LABEL,&data)!=0 { return null }
-    return data as *u8
+    return data as *State
 }
 fn discard(pam: *void) {
-    let ptr = pending(pam)
-    if ptr!=null {
-        ssl.wipe(ptr[0..CAP])
-        pam_set_data(pam,LABEL,null,clear)
+    let s = pending(pam)
+    if s!=null {
+        // Retire even if replacement fails. On success Linux-PAM calls
+        // clear synchronously to release the old mapping.
+        finish(s)
+        if s.relay.pidfd<=2 { pam_set_data(pam,LABEL,null,clear) }
     }
 }
-fn remember(pam: *void, pass: []const u8) -> bool {
+fn save(pam: *void, uid: u32, name: []const u8, pass: []const u8) -> bool {
     discard(pam)
-    if pass.len==0 || pass.len>4096 { return false }
-    var bytes = p.reserve(CAP)
-    if bytes.len!=CAP { return false }
-    f.put(bytes,0,pass.len)
-    mem_copy_bytes(&bytes[4],pass.ptr,pass.len)
+    if pending(pam)!=null || uid==0 || name.len<1 || name.len>MAX_NAME || pass.len<1 || pass.len>MAX_PASS { return false }
+    let born = h.now()
+    if born<0 { return false }
+    var bytes = p.reserve(sizeof(State))
+    if bytes.len!=sizeof(State) { return false }
+    let s = bytes.ptr as *State
+    s.owner = getpid()
+    s.uid = uid
+    s.born = born
+    s.relay.fd = -1
+    s.relay.pidfd = -1
+    mem_copy_bytes(&s.name[0],name.ptr,name.len)
+    s.name[name.len] = 0
+    s.length = pass.len
+    mem_copy_bytes(&s.pass[0],pass.ptr,pass.len)
     if pam_set_data(pam,LABEL,bytes.ptr,clear)!=0 {
         p.release(&bytes)
         return false
     }
     return true
 }
+fn current(s: *State, uid: u32, name: *const u8) -> bool {
+    if s==null || uid==0 || name==null || s.owner!=getpid() || s.uid!=uid ||
+       s.length<1 || s.length>MAX_PASS || !str_equal(&s.name[0],name) { return false }
+    let now = h.now()
+    return now>=s.born && now-s.born<MAX_AGE_MS
+}
+
+// Existing unprivileged fixture. Only synthetic input and pre-opened FDs.
+fn remember(pam: *void, pass: []const u8) -> bool {
+    return save(pam,1,"fixture"[..],pass)
+}
 fn offer(pam: *void, record: i32, channel: i32) -> bool {
     defer discard(pam)
-    let ptr = pending(pam)
-    if ptr==null || record<0 || !ch.local(channel) { return false }
-    let bytes = ptr[0..CAP]
-    let n = f.word(bytes,0)
-    if n==0 || n>4096 { return false }
+    let s = pending(pam)
+    if !current(s,1,"fixture") || record<0 || !ch.local(channel) { return false }
     var frame = p.reserve(h.SIZE)
     defer p.release(&frame)
-    return h.prepare(record,bytes[4..4+n],frame) &&
+    return h.prepare(record,s.pass[..s.length],frame) &&
         ch.send(channel,frame.ptr,h.SIZE,0x4040)==h.SIZE
 }

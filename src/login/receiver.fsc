@@ -1,0 +1,47 @@
+// First foreground permission only. A missing or expired offer is ordinary
+// manual startup. No credential leaves the provider on this connection.
+import keyring.channel as ch
+import keyring.disk as d
+import keyring.protection as p
+import keyring.store as st
+import login.identity as id
+import login.handoff as h
+import login.session as seat
+import std.os
+import std.net
+
+extern "libc.so.6" fn connect(fd: i32, address: *const seat.Address, len: u32) -> i32
+fn claim(v: *st.Vault) -> bool {
+    if v.used==0 || v.damaged || v.busy || v.keys[0].len!=0 || !seat.trusted() { return false }
+    let uid = d.getuid()
+    var s: seat.Session
+    var parent: h.Peer
+    if d.geteuid()!=uid || !seat.peer(0,uid,&parent) || parent.pid!=h.getppid() ||
+       !id.executable(parent.pid,id.SESSION) || !seat.identify(&s,uid) ||
+       !seat.member(&s,parent.pid) { return false }
+    let fd = seat.socket(1,seat.FLAGS,0)
+    if fd<0 { return false }
+    defer net_close(fd as i64)
+    var helper: h.Peer
+    // The root-only helper authenticates its own installed binary. The
+    // unprivileged daemon trusts root via kernel credentials and the
+    // root-owned runtime directory, not access to /proc/<root>/exe.
+    if connect(fd,&s.address,sizeof(seat.Address) as u32)!=0 || !seat.peer(fd,0,&helper) ||
+       !seat.member(&s,helper.pid) || !seat.active(&s) || !seat.quiet(0) { return false }
+    var frame = p.reserve(h.SIZE)
+    defer p.release(&frame)
+    let born = h.now()
+    if born<0 || frame.len!=h.SIZE || !ch.tell(fd,'K') { return false }
+    var watch: [2]ch.Poll
+    watch[0] = ch.Poll { fd:0,events:1 }
+    watch[1] = ch.Poll { fd:fd,events:1 }
+    if ch.poll(&watch[0],2,120)<=0 || watch[0].revents!=0 ||
+       (watch[1].revents & 1)==0 || ch.recv(fd,frame.ptr,h.SIZE,0x60)!=h.SIZE { return false }
+    if !seat.quiet(0) || !seat.within(born,200) || !h.accept(v,frame) { return false }
+    // Recheck after comparing the on-disk snapshot and authenticating
+    // the index. No event is dispatched before this decision.
+    if seat.active(&s) && parent.pid==h.getppid() && seat.quiet(0) &&
+       seat.within(born,200) { return true }
+    p.release(&v.keys[0])
+    return false
+}
