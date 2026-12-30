@@ -1,5 +1,6 @@
 name = "lopix-keyring"
 version = "0.1.0-dev"
+license = "MIT"
 kind = "experimental"
 platform = "x86_64-linux-gnu"
 compiler = "ficshc 26.3.4.1"
