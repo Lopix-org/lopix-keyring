@@ -1,0 +1,149 @@
+// v1 structural checks only. A successful scan never authenticates data.
+// Every length is a little-endian u32 promoted to i64 before arithmetic.
+import std.mem
+import keyring.protection as p
+
+const MAGIC = "LOPIXKEY"
+const HEADER = 40
+const GROUP = 144
+const ITEM = 68
+const MAC = 64
+const TAG = 16
+const MAX_FILE = 33554432
+const MAX_GROUPS = 16
+const MAX_ITEMS = 4096
+const MAX_META = 65536
+const MAX_ALIASES = 16
+
+fn word(b: []const u8, off: i64) -> i64 {
+    var n: i64
+    for i in 0..4 { n |= (b[off+i] as i64) << (8*i) }
+    return n
+}
+fn put(b: []u8, off: i64, n: i64) {
+    for i in 0..4 { b[off+i] = ((n >> (8*i)) & 255) as u8 }
+}
+fn same(a: []const u8, b: []const u8) -> bool {
+    return a.len == b.len && (a.len == 0 || mem_cmp_bytes(a.ptr,b.ptr,a.len)==0)
+}
+fn before(a: []const u8, b: []const u8) -> bool {
+    var n = a.len
+    if b.len < n { n = b.len }
+    for i in 0..n { if a[i] != b[i] { return a[i] < b[i] } }
+    return a.len < b.len
+}
+fn text(b: []const u8) -> bool {
+    var i = 0
+    while i < b.len {
+        let c = b[i]
+        i += 1
+        if c == 0 { return false }
+        if c < 128 { continue }
+        if c < 194 || c > 244 || i >= b.len { return false }
+        let d = b[i]
+        if (c == 224 && d < 160) || (c == 237 && d >= 160) ||
+           (c == 240 && d < 144) || (c == 244 && d >= 144) { return false }
+        var count = 1
+        if c >= 240 { count = 3 } else if c >= 224 { count = 2 }
+        if count > b.len-i { return false }
+        for j in 0..count { if (b[i+j] & 192) != 128 { return false } }
+        i += count
+    }
+    return true
+}
+fn string(b: []const u8, pos: *i64, dest: *[]const u8) -> bool {
+    if b.len-*pos < 4 { return false }
+    let n = word(b,*pos)
+    *pos += 4
+    if n > b.len-*pos { return false }
+    *dest = b[*pos..*pos+n]
+    *pos += n
+    return text(*dest)
+}
+struct Aliases { names: [MAX_GROUPS*MAX_ALIASES][]const u8, count: i64 }
+fn metadata(b: []const u8, aliases: *Aliases) -> bool {
+    if b.len > MAX_META { return false }
+    var pos = 0
+    var value: []const u8
+    if !string(b,&pos,&value) { return false }
+    // Items store two 64-bit timestamps before their attributes.
+    if aliases == null { pos += 16 }
+    if b.len-pos < 4 { return false }
+    let n = word(b,pos)
+    pos += 4
+    if n > 64 || (aliases != null && n > MAX_ALIASES) { return false }
+    var prior: []const u8
+    for i in 0..n {
+        var name: []const u8
+        if !string(b,&pos,&name) || name.len == 0 || !before(prior,name) { return false }
+        prior = name
+        if aliases == null {
+            if !string(b,&pos,&value) { return false }
+        } else {
+            if name.len > 255 || aliases.count >= MAX_GROUPS*MAX_ALIASES { return false }
+            for j in 0..aliases.count { if same(name,aliases.names[j]) { return false } }
+            aliases.names[aliases.count] = name
+            aliases.count += 1
+        }
+    }
+    return pos == b.len
+}
+fn profile(g: []const u8) -> bool {
+    return word(g,20)==1 && word(g,24)==p.VERSION as i64 && word(g,28)==p.COST as i64 &&
+           word(g,32)==p.ITER as i64 && word(g,36)==p.LANES as i64
+}
+fn scan(b: []const u8) -> bool {
+    if b.len < HEADER || b.len > MAX_FILE || !same(b[..8],MAGIC[..]) ||
+       word(b,8)!=1 || word(b,12)!=b.len || word(b,32)==0 { return false }
+    let count = word(b,36)
+    if count < 1 || count > MAX_GROUPS { return false }
+    var ids: [MAX_GROUPS][]const u8
+    var names: Aliases
+    var pos = HEADER
+    var total = 0
+    var newest = 0
+    for i in 0..count {
+        if b.len-pos < GROUP+MAC { return false }
+        let n = word(b,pos)
+        if n < GROUP+MAC || n > b.len-pos { return false }
+        let g = b[pos..pos+n-MAC]
+        pos += n
+        if !profile(g) || word(g,132)==0 { return false }
+        if word(g,132) > newest { newest = word(g,132) }
+        ids[i] = g[4..20]
+        for j in 0..i { if same(ids[i],ids[j]) { return false } }
+        var start = GROUP+word(g,136)
+        if start > g.len || !metadata(g[GROUP..start],&names) { return false }
+        let items = word(g,140)
+        total += items
+        if total > MAX_ITEMS { return false }
+        var prior: []const u8
+        for j in 0..items {
+            if g.len-start < ITEM+TAG { return false }
+            let size = word(g,start)
+            if size < ITEM+TAG || size > g.len-start { return false }
+            let record = g[start..start+size]
+            let end = ITEM+word(record,64)
+            let bytes = size-end-TAG
+            if bytes < 5 || bytes > p.MAX_PLAIN || !metadata(record[ITEM..end],null) ||
+               !before(prior,record[4..20]) { return false }
+            prior = record[4..20]
+            start += size
+        }
+        if start != g.len { return false }
+    }
+    return pos == b.len && newest == word(b,32)
+}
+// Only use offsets from a successful scan of these exact bytes.
+fn offset(b: []const u8, index: i64) -> i64 {
+    if index < 0 || index >= word(b,36) { return -1 }
+    var start = HEADER
+    for i in 0..index { start += word(b,start) }
+    return start
+}
+fn item(g: []const u8, index: i64) -> i64 {
+    if index < 0 || index >= word(g,140) { return -1 }
+    var start = GROUP+word(g,136)
+    for i in 0..index { start += word(g,start) }
+    return start
+}

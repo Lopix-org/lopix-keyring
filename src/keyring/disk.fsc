@@ -1,0 +1,158 @@
+// Linux x86-64. The caller supplies the verified, already-open private
+// parent directory. Hold the sibling file lock across read and commit.
+import keyring.format as f
+import keyring.vault as v
+import lopix.service.secret_crypto as ssl
+import std.mem
+import std.os
+
+extern "libc.so.6" fn getuid() -> u32
+extern "libc.so.6" fn geteuid() -> u32
+extern "libc.so.6" fn mkdirat(dir: i32, name: *const u8, mode: u32) -> i32
+extern "libc.so.6" fn openat(dir: i32, name: *const u8, flags: i32, mode: u32) -> i32
+extern "libc.so.6" fn unlinkat(dir: i32, name: *const u8, flags: i32) -> i32
+extern "libc.so.6" fn renameat2(dir: i32, old: *const u8, to: i32, name: *const u8, flags: u32) -> i32
+extern "libc.so.6" fn fsync(fd: i32) -> i32
+extern "libc.so.6" fn flock(fd: i32, flags: i32) -> i32
+extern "libc.so.6" fn __errno_location() -> *i32
+extern "libc.so.6" fn statx(fd: i32, path: *const u8, flags: i32, mask: u32, out: *Info) -> i32
+struct Info {
+    mask: u32, block: u32, attributes: u64, links: u32, uid: u32, gid: u32,
+    mode: u16, pad: u16, ino: u64, size: u64, rest: [26]u64
+}
+const DIR = 0xb0000 // O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+const FILE = 0xa0800 // O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC
+const NAME = "vault.v1"
+struct Writer { dir: i32, lock: i32, ready: bool }
+enum Result { Failed, Saved, Uncertain }
+fn inspect(fd: i32, dir: bool) -> i64 {
+    var info: Info
+    if statx(fd,"",0x1000,0x7ff,&info)!=0 || (info.mask & 0x20f)!=0x20f ||
+       info.uid != geteuid() { return -1 }
+    if dir {
+        if info.mode == 0x41c0 { return 0 } // directory 0700
+        return -1
+    }
+    if info.mode != 0x8180 || info.links != 1 || info.size > f.MAX_FILE { return -1 }
+    return info.size as i64
+}
+fn acquire(w: *Writer, parent: i32, create: bool) -> bool {
+    if w.ready || getuid()==0 || getuid()!=geteuid() || inspect(parent,true)<0 { return false }
+    if create {
+        if mkdirat(parent,"keyring",0x1c0) != 0 && __errno_location()[0] != 17 { return false }
+        if fsync(parent) != 0 { return false }
+    }
+    let fd = openat(parent,"keyring",DIR,0)
+    if fd < 0 { return false }
+    if inspect(fd,true)<0 { os_close(fd as i64); return false }
+    // The lock inode survives atomic replacements. Never unlink it.
+    let lock = openat(fd,"vault.lock",(FILE|0x42) as i32,0x180)
+    if lock<0 || inspect(lock,false)!=0 || flock(lock,6)!=0 {
+        if lock>=0 { os_close(lock as i64) }
+        os_close(fd as i64)
+        return false
+    }
+    w.dir = fd
+    w.lock = lock
+    w.ready = true
+    return true
+}
+fn close(w: *Writer) {
+    if w.ready { os_close(w.lock as i64); os_close(w.dir as i64) }
+    w.ready = false
+    w.lock = -1
+    w.dir = -1
+}
+// Zero is reserved for ENOENT. Empty, oversized and malformed files fail.
+fn load(w: *const Writer, buf: []u8) -> i64 {
+    if !w.ready { return -1 }
+    let fd = openat(w.dir,NAME,FILE,0)
+    if fd < 0 {
+        if __errno_location()[0] == 2 { return 0 }
+        return -1
+    }
+    defer os_close(fd as i64)
+    let n = inspect(fd,false)
+    if n < f.HEADER || n > buf.len { return -1 }
+    var done = 0
+    while done < n {
+        let amount = os_read(fd as i64,&buf[done],n-done)
+        if amount <= 0 { return -1 }
+        done += amount
+    }
+    if inspect(fd,false) != n || !f.scan(buf[..n]) { return -1 }
+    return n
+}
+fn matches(dir: i32, name: *const u8, data: []const u8) -> bool {
+    let fd = openat(dir,name,FILE,0)
+    if fd < 0 { return data.len==0 && __errno_location()[0]==2 }
+    defer os_close(fd as i64)
+    if data.len==0 || inspect(fd,false)!=data.len { return false }
+    var buf: [8192]u8
+    var pos = 0
+    while pos < data.len {
+        var need = data.len-pos
+        if need > 8192 { need = 8192 }
+        let n = os_read(fd as i64,&buf[0],need)
+        if n <= 0 || mem_cmp_bytes(&buf[0],&data[pos],n)!=0 { return false }
+        pos += n
+    }
+    return inspect(fd,false)==data.len
+}
+fn stage(dir: i32, data: []const u8, name: []u8) -> bool {
+    var random: [16]u8
+    if name.len < 38 || !ssl.random_bytes(random[..]) { return false }
+    mem_copy_bytes(name.ptr,".new-",5)
+    for i in 0..16 {
+        name[5+i*2] = "0123456789abcdef"[random[i]>>4]
+        name[6+i*2] = "0123456789abcdef"[random[i]&15]
+    }
+    name[37] = 0
+    let fd = openat(dir,name.ptr,(FILE|0xc1) as i32,0x180) // WRONLY | CREAT | EXCL, 0600
+    if fd < 0 { return false }
+    var ok: bool
+    defer { if !ok { unlinkat(dir,name.ptr,0) } }
+    var done = 0
+    while done < data.len {
+        let n = os_write(fd as i64,&data[done],data.len-done)
+        if n <= 0 { break }
+        done += n
+    }
+    let synced = done == data.len && fsync(fd)==0
+    ok = os_close(fd as i64)==0 && synced && matches(dir,name.ptr,data)
+    return ok
+}
+// A mutation may replace one authenticated collection or append one.
+// All other collections must remain byte-identical, including locked ones.
+fn valid_update(old: []const u8, next: []const u8, group: i64, master: []const u8) -> bool {
+    let pos = v.checked(next,group,master)
+    if pos < 0 || f.word(next,pos+132)!=f.word(next,32) { return false }
+    let count = f.word(next,36)
+    if old.len == 0 { return count==1 && f.word(next,32)==1 }
+    if !f.scan(old) || !f.same(old[16..32],next[16..32]) ||
+       f.word(old,32)+1 != f.word(next,32) { return false }
+    let prior = f.word(old,36)
+    if count!=prior && (count!=prior+1 || group!=prior) { return false }
+    for i in 0..prior {
+        let a = f.offset(old,i)
+        let b = f.offset(next,i)
+        if i == group {
+            if !f.same(old[a+4..a+20],next[b+4..b+20]) ||
+               !v.authentic(old,old[a..a+f.word(old,a)],master) { return false }
+        } else if !f.same(old[a..a+f.word(old,a)],next[b..b+f.word(next,b)]) { return false }
+    }
+    return true
+}
+fn commit(w: *Writer, old: []const u8, next: []const u8, group: i64, master: []const u8) -> Result {
+    if !w.ready || inspect(w.dir,true)<0 || !valid_update(old,next,group,master) { return Result.Failed }
+    var name: [38]u8
+    if !stage(w.dir,next,name[..]) { return Result.Failed }
+    var flags = 0u32
+    if old.len==0 { flags = 1 } // RENAME_NOREPLACE
+    if !matches(w.dir,NAME,old) || renameat2(w.dir,&name[0],w.dir,NAME,flags)!=0 {
+        unlinkat(w.dir,&name[0],0)
+        return Result.Failed
+    }
+    if fsync(w.dir)!=0 { close(w); return Result.Uncertain }
+    return Result.Saved
+}

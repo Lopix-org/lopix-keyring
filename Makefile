@@ -15,20 +15,15 @@ FLAGS = -O2 --memory=$(MEMORY) --mem-warnings-as-errors --mem-strict-static -Wme
 COMPILE = $(FICSHC) -I src -I $(LIBS)/src -I $(FICSH_ROOT) $(FLAGS)
 MODS = $(wildcard src/keyring/*.fsc)
 unexport DISPLAY XAUTHORITY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS SSH_AUTH_SOCK
-# Optional package probe on an Arch-family build host. Overlay only the
-# selected files in the private mount namespace. Resolve all links up front.
-ifneq ($(TARGET_ROOT),)
-TARGET_LIB = $(firstword $(wildcard $(TARGET_ROOT)/usr/lib/x86_64-linux-gnu $(TARGET_ROOT)/usr/lib64))
-OVERLAY = --ro-bind $(realpath $(TARGET_ROOT)/usr/bin/secret-tool) /usr/bin/secret-tool \
- --ro-bind $(realpath $(TARGET_LIB)/libcrypto.so.$(CRYPTO_ABI)) /usr/lib/libcrypto.so.$(CRYPTO_ABI) \
- --ro-bind $(realpath $(TARGET_LIB)/libsecret-1.so.0) /usr/lib/libsecret-1.so.0.0.0
-endif
-PRIVATE = bwrap --die-with-parent --new-session --unshare-all --clearenv \
- --ro-bind /usr /usr --ro-bind /etc /etc --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+# Optional extracted distro userspace. No host libraries are mounted when set.
+TARGET_ROOT ?=
+PRIVATE = timeout 30 bwrap --die-with-parent --new-session --unshare-all --clearenv \
+ --ro-bind $(TARGET_ROOT)/usr /usr --ro-bind $(TARGET_ROOT)/etc /etc --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
  --tmpfs /usr/share/dbus-1/services --tmpfs /etc/pam.d --dev /dev --proc /proc --tmpfs /tmp \
  --perms 0700 --dir /tmp/home --perms 0700 --dir /tmp/run --setenv XDG_RUNTIME_DIR /tmp/run \
  --setenv HOME /tmp/home --setenv LANG C.UTF-8 --setenv PATH /usr/bin --setenv LOPIX_KEYRING_TEST 1 \
- $(OVERLAY) --ro-bind $(abspath $(OUT)) /suite --chdir /tmp -- /usr/bin/timeout 30
+ --ro-bind $(abspath $(OUT)) /suite --ro-bind $(abspath tests/data/v1.bin) /vector \
+ $(CROSS) --chdir /tmp --
 
 .PHONY: all test matrix transfer pam integration
 all: $(OUT)/provider
@@ -55,9 +50,29 @@ pam: $(OUT)/pam_probe.so $(OUT)/pam
 	$(PRIVATE) /suite/pam
 integration: $(OUT)/provider $(OUT)/suite
 	$(PRIVATE) dbus-run-session -- /suite/suite
-test: transfer pam integration
+.PHONY: vault benchmark abi
+benchmark: $(OUT)/vault
+	$(PRIVATE) /suite/vault benchmark
+abi: $(OUT)/provider $(OUT)/vault $(OUT)/transfer
+	@for program in $^; do \
+		imports=$$(readelf -d $$program | sed -n 's/.*Shared library: \[\(libcrypto\.so\.[^]]*\|libssl\.so[^]]*\|libsodium\.so[^]]*\)\].*/\1/p'); \
+		test "$$imports" = "libcrypto.so.$(CRYPTO_ABI)" || { echo "Unexpected crypto import in $$program"; exit 1; }; \
+	done
+vault: $(OUT)/vault
+	$(PRIVATE) /suite/vault
+	ulimit -l 0 && $(PRIVATE) /suite/vault no-lock
+test: abi transfer pam integration vault
 matrix:
 	$(MAKE) test MEMORY=fast CRYPTO_ABI=3
 	$(MAKE) test MEMORY=strict CRYPTO_ABI=3
 	$(MAKE) test MEMORY=fast CRYPTO_ABI=4
 	$(MAKE) test MEMORY=strict CRYPTO_ABI=4
+	$(MAKE) exchange MEMORY=fast
+	$(MAKE) exchange MEMORY=strict
+.PHONY: exchange
+exchange: CROSS = --ro-bind $(abspath build/crypto3-$(MEMORY)/vault) /v3 --ro-bind $(abspath build/crypto4-$(MEMORY)/vault) /v4
+exchange:
+	$(MAKE) build/crypto3-$(MEMORY)/vault CRYPTO_ABI=3
+	$(MAKE) build/crypto4-$(MEMORY)/vault CRYPTO_ABI=4
+	$(PRIVATE) sh -ec '/v3 create && /v4 update && /v3 verify'
+	$(PRIVATE) sh -ec '/v4 create && /v3 update && /v4 verify'

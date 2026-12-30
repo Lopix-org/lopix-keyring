@@ -13,6 +13,7 @@ crypto = "OpenSSL 3.2+ with the required algorithms"
 4 = "libcrypto.so.4"
 
 [tests]
+imports = ["readelf (binutils)"]
 isolation = ["bubblewrap", "timeout", "dbus-run-session", "dbus-daemon"]
 client = ["secret-tool", "libsecret-1.so.0"]
 pam = ["libpam.so.0 with pam_start_confdir"]

@@ -1,0 +1,100 @@
+// All transforms delegate to the selected OpenSSL provider. No algorithm
+// substitution. The fixture has a single, bounded Argon2id cost profile.
+import lopix.service.secret_crypto as ssl
+import std.os
+import std.mem
+extern "libc.so.6" fn mlock(p: *const void, size: u64) -> i32
+extern "libc.so.6" fn munlock(p: *const void, size: u64) -> i32
+extern "libc.so.6" fn madvise(p: *void, size: u64, advice: i32) -> i32
+extern "libc.so.6" fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32
+
+const VERSION = 19u32
+const COST = 65536u32
+const ITER = 3u32
+const LANES = 1u32
+const VALUE = 1048576
+const CONTENT = 255
+const MAX_PLAIN = VALUE+CONTENT+4
+
+// Unshared anonymous mapping. Callers must never copy an owning buffer.
+fn protect_process() -> bool { return prctl(4,0,0,0,0) == 0 }
+fn reserve(n: i64) -> []u8 {
+    var empty: []u8
+    if n < 1 || n > MAX_PLAIN { return empty }
+    let p = os_mmap(n)
+    if p == null { return empty }
+    // MADV_DONTDUMP and MADV_WIPEONFORK
+    if madvise(p,n as u64,16) != 0 || madvise(p,n as u64,18) != 0 || mlock(p,n as u64) != 0 {
+        let _ = os_munmap(p,n)
+        return empty
+    }
+    return p[0..n]
+}
+fn release(b: *[]u8) {
+    let data = *b
+    if data.len == 0 { return }
+    ssl.wipe(data)
+    munlock(data.ptr,data.len as u64)
+    let _ = os_munmap(data.ptr,data.len)
+    var empty: []u8
+    *b = empty
+}
+fn password_key(password: []const u8, salt: []const u8, key: []u8) -> bool {
+    ssl.wipe(key)
+    if password.len < 1 || password.len > 4096 || salt.len != 32 || key.len != 32 { return false }
+    var params: [7]ssl.Param
+    let mem = COST
+    let iter = ITER
+    let lanes = LANES
+    let version = VERSION
+    params[0] = ssl.octets("pass",password)
+    params[1] = ssl.octets("salt",salt)
+    params[2] = ssl.number("memcost",&mem)
+    params[3] = ssl.number("iter",&iter)
+    params[4] = ssl.number("lanes",&lanes)
+    params[5] = ssl.number("version",&version)
+    return ssl.derive("ARGON2ID",params[..],key)
+}
+fn index_mac(master: []const u8, file_id: []const u8, collection: []const u8, mac: []u8) -> bool {
+    var key = reserve(32)
+    defer release(&key)
+    var n: u64
+    return master.len == 32 && file_id.len == 16 && mac.len == 64 && key.len == 32 &&
+        ssl.hkdf(master,file_id,"lopix-keyring/v1/index"[..],key) &&
+        ssl.EVP_Q_mac(null,"BLAKE2BMAC",null,null,null,key.ptr,32,collection.ptr,
+            collection.len as u64,mac.ptr,64,&n) != null && n == 64
+}
+fn item_key(master: []const u8, file_id: []const u8, group_id: []const u8, salt: []const u8, key: []u8) -> bool {
+    let label = "lopix-keyring/v1/item"[..]
+    if master.len != 32 || file_id.len != 16 || group_id.len != 16 || salt.len != 32 || key.len != 32 { return false }
+    var info: [64]u8
+    mem_copy_bytes(&info[0],label.ptr,label.len)
+    mem_copy_bytes(&info[label.len],file_id.ptr,16)
+    mem_copy_bytes(&info[label.len+16],group_id.ptr,16)
+    return ssl.hkdf(master,salt,info[..label.len+32],key)
+}
+// output is a dedicated private buffer. GCM emits exactly the input length
+// in Update. Never publish any plaintext until Final has authenticated it.
+fn gcm(enc: bool, key: []const u8, nonce: []const u8, aad: []const u8,
+       input: []const u8, output: []u8, tag: []u8) -> bool {
+    var ok: bool
+    defer { if !ok { ssl.wipe(output) } }
+    if key.len != 32 || nonce.len != 12 || tag.len != 16 || aad.len < 1 ||
+       aad.len > 65604 || input.len < 1 || input.len > MAX_PLAIN || output.len != input.len { return false }
+    let cipher = ssl.EVP_CIPHER_fetch(null,"AES-256-GCM",null)
+    if cipher == null { return false }
+    defer ssl.EVP_CIPHER_free(cipher)
+    let ctx = ssl.EVP_CIPHER_CTX_new()
+    if ctx == null { return false }
+    defer ssl.EVP_CIPHER_CTX_free(ctx)
+    var tail: [16]u8
+    defer ssl.wipe(tail[..])
+    var n: i32
+    ok = ssl.EVP_CipherInit_ex2(ctx,cipher,key.ptr,nonce.ptr,enc as i32,null) == 1 &&
+         ssl.EVP_CipherUpdate(ctx,null,&n,aad.ptr,aad.len as i32) == 1 &&
+         ssl.EVP_CipherUpdate(ctx,output.ptr,&n,input.ptr,input.len as i32) == 1 && n as i64 == input.len &&
+         (enc || ssl.EVP_CIPHER_CTX_ctrl(ctx,0x11,16,tag.ptr) == 1) &&
+         ssl.EVP_CipherFinal_ex(ctx,&tail[0],&n) == 1 && n == 0 &&
+         (!enc || ssl.EVP_CIPHER_CTX_ctrl(ctx,0x10,16,tag.ptr) == 1)
+    return ok
+}

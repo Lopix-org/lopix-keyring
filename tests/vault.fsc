@@ -1,0 +1,260 @@
+import keyring.disk as d
+import keyring.vault as v
+import keyring.format as f
+import keyring.protection as p
+import std.testing
+import std.env
+import std.mem
+import std.os
+import std.io
+
+const FIRST = "synthetic"
+const SECOND = "example-change"
+const TYPE = "application/octet-stream"
+const DATA = "\x00\xff\x00\x05"
+extern "libc.so.6" fn symlinkat(target: *const u8, dir: i32, name: *const u8) -> i32
+extern "libc.so.6" fn fchmod(fd: i32, mode: u32) -> i32
+
+fn opened(b: []const u8, key: []const u8, expected: []const u8) -> bool {
+    var body = v.read(b,0,0,key)
+    defer p.release(&body)
+    let n = TYPE[..].len
+    return body.len == 4+n+expected.len && f.word(body,0)==n &&
+        f.same(body[4..4+n],TYPE[..]) && f.same(body[4+n..],expected)
+}
+fn refused(b: []const u8, password: []const u8) -> bool {
+    var key = v.unlock(b,0,password)
+    defer p.release(&key)
+    return key.len==0
+}
+fn vector() {
+    let fd = d.openat(-100,"/vector",d.FILE,0)
+    var buf: [512]u8
+    if fd < 0 { test_expect(false,"fixture available"); return }
+    defer os_close(fd as i64)
+    let n = os_read(fd as i64,&buf[0],512)
+    test_expect(n==443 && f.scan(buf[..n]),"independent v1 sample")
+    if n!=443 { return }
+    let b = buf[..n]
+    var key = v.unlock(b,0,FIRST[..])
+    defer p.release(&key)
+    test_expect(opened(b,key,DATA[..]),"independent wrapper, index and item")
+    test_expect(refused(b,""[..]) && refused(b,SECOND[..]),"empty and incorrect passwords")
+    var rejected = true
+    for end in 0..n { if f.scan(b[..end]) { rejected = false } }
+    test_expect(rejected && !f.scan(buf[..n+1]),"all truncations and trailing bytes")
+    // Mutate each byte individually. Structural validation or collection
+    // authentication must reject every change before releasing an item.
+    for i in 0..n {
+        b[i] ^= 1
+        if v.checked(b,0,key)>=0 { rejected = false }
+        b[i] ^= 1
+    }
+    test_expect(rejected,"authenticated envelope, metadata, values and tags")
+    b[68] ^= 128
+    test_expect(!f.scan(b),"reject unsupported Argon2id cost before deriving")
+    b[68] ^= 128
+    b[124] ^= 1
+    test_expect(refused(b,FIRST[..]),"damaged wrapper remains locked")
+    b[124] ^= 1
+    let rec = f.HEADER+f.item(b[f.HEADER..],0)
+    for at in [12,36,40,176,180,rec,rec+64] {
+        let prior = f.word(b,at)
+        f.put(b,at,4294967295)
+        test_expect(!f.scan(b),"oversized length or count")
+        f.put(b,at,prior)
+    }
+    let meta = b[f.HEADER+f.GROUP..rec]
+    var names: f.Aliases
+    test_expect(f.metadata(meta,&names) && !f.metadata(meta,&names),"reject conflicting aliases")
+    test_expect(!f.text("\xc0\x80"[..]) && !f.text("\x00"[..]) && !f.text("\xed\xa0\x80"[..]) &&
+                f.text("keyring 🔑"[..]),"strict metadata encoding")
+}
+fn primitives() {
+    var key = p.reserve(32)
+    defer p.release(&key)
+    test_expect(key.len == 32,"dedicated locked buffer")
+    var salt: [32]u8
+    test_expect(p.password_key(FIRST[..],salt[..],key),"Argon2id")
+    var mac: [64]u8
+    test_expect(p.index_mac(key,salt[..16],"sample"[..],mac[..]),"BLAKE2BMAC")
+    var tmp: [8]u8
+    var buf: [8]u8
+    var tag: [16]u8
+    test_expect(p.gcm(true,key,salt[..12],"aad"[..],"abcde123"[..],tmp[..],tag[..]),"GCM")
+    test_expect(p.gcm(false,key,salt[..12],"aad"[..],tmp[..],buf[..],tag[..]) &&
+                mem_cmp_bytes(&buf[0],"abcde123",8)==0,"GCM authentication")
+    tag[0] ^= 1
+    test_expect(!p.gcm(false,key,salt[..12],"aad"[..],tmp[..],buf[..],tag[..]) &&
+                mem_cmp_bytes(&buf[0],&salt[0],8)==0,"GCM failure wipes output")
+    p.release(&key)
+    test_expect(key.len==0 && key.ptr==null,"lock releases key mapping")
+}
+fn limits() {
+    let cap = p.VALUE+f.MAX_META+2048
+    let buf = os_mmap(cap)
+    if buf==null { test_expect(false,"allocate snapshot"); return }
+    defer { let _ = os_munmap(buf,cap) }
+    let b = buf[0..cap]
+    var meta: [f.MAX_META]u8
+    var empty: [8]u8
+    let n = v.append(b,0,empty[..],FIRST[..])
+    if n<0 { test_expect(false,"create limit fixture"); return }
+    var key = v.unlock(b[..n],0,FIRST[..])
+    defer p.release(&key)
+    var input = p.reserve(p.VALUE+1)
+    defer p.release(&input)
+    if input.len!=p.VALUE+1 { test_expect(false,"lock full value buffer"); return }
+    input[p.VALUE-1] = 255
+    f.put(meta[..],0,f.MAX_META-24)
+    for i in 4..f.MAX_META-20 { meta[i] = 'a' }
+    test_expect(v.write(b,n,0,-1,key,meta[..],TYPE[..],input)<0,"one byte above the limit")
+    let next = v.write(b,n,0,-1,key,meta[..],TYPE[..],input[..p.VALUE])
+    test_expect(next>0 && opened(b[..next],key,input[..p.VALUE]),"1 MiB value and 64 KiB metadata")
+}
+fn groups() {
+    var b: [4096]u8
+    var meta: [24]u8
+    var n = v.append(b[..],0,meta[..8],FIRST[..])
+    n = v.append(b[..],n,meta[..8],SECOND[..])
+    if n<0 { test_expect(false,"two collections"); return }
+    var a = v.unlock(b[..n],0,FIRST[..])
+    var other = v.unlock(b[..n],1,SECOND[..])
+    defer p.release(&a)
+    defer p.release(&other)
+    test_expect(a.len==32 && other.len==32 && v.checked(b[..n],0,other)<0,"independent collections")
+    n = v.write(b[..],n,0,-1,a,meta[..],TYPE[..],DATA[..])
+    if n<0 { test_expect(false,"insert before locked collection"); return }
+    test_expect(v.checked(b[..n],1,other)>0 && opened(b[..n],a,DATA[..]),"preserve sibling bytes on growth")
+    n = v.erase(b[..n],0,0,a)
+    if n<0 { test_expect(false,"remove before locked collection"); return }
+    test_expect(v.checked(b[..n],1,other)>0 && f.word(b[..],f.HEADER+140)==0,"preserve sibling bytes on shrink")
+    let end = f.offset(b[..n],1)
+    mem_copy_bytes(&b[end+4],&b[f.HEADER+4],16)
+    test_expect(!f.scan(b[..n]),"reject duplicate collection identifiers")
+    // Start again after the deliberately damaged draft.
+    n = v.append(b[..],0,meta[..8],FIRST[..])
+    p.release(&a)
+    if n<0 { test_expect(false,"new collection"); return }
+    a = v.unlock(b[..n],0,FIRST[..])
+    for i in 0..3 { n = v.write(b[..],n,0,-1,a,meta[..],TYPE[..],DATA[..]) }
+    if n<0 { test_expect(false,"three items"); return }
+    let off = f.HEADER+f.item(b[f.HEADER..n],0)
+    var saved: [60]u8
+    mem_copy_bytes(&saved[0],&b[off+4],60)
+    n = v.write(b[..],n,0,0,a,meta[..],TYPE[..],""[..])
+    test_expect(n>0 && opened(b[..n],a,""[..]) && f.same(b[off+4..off+20],saved[..16]) &&
+        !f.same(b[off+20..off+52],saved[16..48]) && !f.same(b[off+52..off+64],saved[48..]),"replace keeps ID and refreshes salt and nonce")
+    if n<0 { return }
+    n = v.erase(b[..n],0,0,a)
+    test_expect(n>0 && opened(b[..n],a,DATA[..]) && f.word(b[..],f.HEADER+140)==2,"delete exactly one")
+    if n<0 { return }
+    let second = f.HEADER+f.item(b[f.HEADER..n],1)
+    mem_copy_bytes(&b[second+4],&b[off+4],16)
+    test_expect(!f.scan(b[..n]),"reject duplicate item identifiers")
+}
+fn start(w: *d.Writer) -> bool {
+    var file: [4096]u8
+    var draft: [4096]u8
+    var meta: [24]u8
+    if d.load(w,file[..])!=0 { return false }
+    let n = v.append(file[..],0,meta[..8],FIRST[..])
+    if n<0 { return false }
+    var k = v.unlock(file[..n],0,FIRST[..])
+    defer p.release(&k)
+    if d.commit(w,""[..],file[..n],0,k)!=d.Result.Saved { return false }
+    mem_copy_bytes(&draft[0],&file[0],n)
+    let next = v.write(draft[..],n,0,-1,k,meta[..],TYPE[..],DATA[..])
+    return next>n && d.commit(w,file[..n],draft[..next],0,k)==d.Result.Saved
+}
+fn change(w: *d.Writer) -> bool {
+    var old: [4096]u8
+    var draft: [4096]u8
+    let n = d.load(w,old[..])
+    if n<=0 { return false }
+    var k = v.unlock(old[..n],0,FIRST[..])
+    defer p.release(&k)
+    if !opened(old[..n],k,DATA[..]) { return false }
+    mem_copy_bytes(&draft[0],&old[0],n)
+    if !v.change_password(draft[..n],0,FIRST[..],SECOND[..]) { return false }
+    let item = f.HEADER+f.item(old[f.HEADER..n],0)
+    test_expect(f.same(draft[item..n-f.MAC],old[item..n-f.MAC]) && !f.same(draft[80..112],old[80..112]),"rewrap preserves item and refreshes salt")
+    var temp: [38]u8
+    test_expect(d.stage(w.dir,draft[..n],temp[..]) && d.matches(w.dir,d.NAME,old[..n]),"interrupted before rename preserves old state")
+    if d.commit(w,old[..n],draft[..n],0,k)!=d.Result.Saved { return false }
+    test_expect(d.commit(w,old[..n],draft[..n],0,k)==d.Result.Failed,"reject stale snapshot")
+    return true
+}
+fn verify(w: *d.Writer) -> bool {
+    var file: [4096]u8
+    let n = d.load(w,file[..])
+    if n<=0 || !refused(file[..n],FIRST[..]) { return false }
+    var k = v.unlock(file[..n],0,SECOND[..])
+    defer p.release(&k)
+    return opened(file[..n],k,DATA[..])
+}
+fn unsafe_paths(w: *d.Writer) {
+    let fd = d.openat(w.dir,d.NAME,d.FILE,0)
+    var buf: [4096]u8
+    if fd<0 { test_expect(false,"test file"); return }
+    defer os_close(fd as i64)
+    test_expect(fchmod(fd,0x1a4)==0 && d.load(w,buf[..])<0,"reject readable permissions")
+    test_expect(d.renameat2(w.dir,d.NAME,w.dir,"old",1)==0 && symlinkat("old",w.dir,d.NAME)==0 &&
+            d.load(w,buf[..])<0,"reject symlink")
+    test_expect(d.unlinkat(w.dir,d.NAME,0)==0,"remove test link")
+    let empty = d.openat(w.dir,d.NAME,0xa08c1,0x180)
+    test_expect(empty>=0 && d.load(w,buf[..])<0 && !d.matches(w.dir,d.NAME,""[..]),"empty file is damage")
+    if empty>=0 { os_close(empty as i64) }
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if !env_has("LOPIX_KEYRING_TEST") || !p.protect_process() { return 2 }
+    if argc==2 && str_equal(argv[1],"benchmark") {
+        var key = p.reserve(32)
+        defer p.release(&key)
+        var salt: [32]u8
+        let start = os_clock_ns()
+        for i in 0..10 {
+            salt[0] = i as u8
+            if !p.password_key(FIRST[..],salt[..],key) { return 6 }
+        }
+        io_print("Argon2id mean over 10 derivations (ms) = ")
+        io_print_i64((os_clock_ns()-start)/10000000)
+        io_println("")
+        return 0
+    }
+    if argc==2 && str_equal(argv[1],"no-lock") {
+        var key = p.reserve(32)
+        defer p.release(&key)
+        test_expect(key.len==0,"refuse unlocked key memory")
+        var draft: [512]u8
+        var meta: [8]u8
+        test_expect(v.append(draft[..],0,meta[..],FIRST[..])<0,"refuse new vault without mlock")
+        return test_finish()
+    }
+    let parent = d.openat(-100,"/tmp/home",d.DIR,0)
+    if parent<0 { return 3 }
+    defer os_close(parent as i64)
+    var writer: d.Writer
+    defer d.close(&writer)
+    if !d.acquire(&writer,parent,argc==1 || str_equal(argv[1],"create")) { return 4 }
+    if argc==2 {
+        if str_equal(argv[1],"create") { test_expect(start(&writer),"create snapshot") }
+        else if str_equal(argv[1],"update") { test_expect(change(&writer),"open and change passphrase") }
+        else if str_equal(argv[1],"verify") { test_expect(verify(&writer),"reopen updated snapshot") }
+        else { return 5 }
+        return test_finish()
+    }
+    primitives()
+    vector()
+    limits()
+    groups()
+    var other: d.Writer
+    defer d.close(&other)
+    test_expect(!d.acquire(&other,parent,false),"single writer")
+    test_expect(start(&writer),"create and commit")
+    test_expect(change(&writer),"change password")
+    d.close(&writer)
+    test_expect(d.acquire(&writer,parent,false) && verify(&writer),"reopen with new password only")
+    unsafe_paths(&writer)
+    return test_finish()
+}

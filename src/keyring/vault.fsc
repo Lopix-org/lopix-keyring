@@ -1,0 +1,195 @@
+// Each mutation edits a disposable copy. On any failure discard the draft.
+// A successful return gives the exact length for the durable writer.
+import keyring.format as f
+import keyring.protection as p
+import lopix.service.secret_crypto as ssl
+import std.mem
+
+fn authentic(b: []const u8, g: []const u8, master: []const u8) -> bool {
+    var expected: [f.MAC]u8
+    let end = g.len-f.MAC
+    return p.index_mac(master,b[16..32],g[..end],expected[..]) &&
+        ssl.CRYPTO_memcmp(&expected[0],&g[end],f.MAC)==0
+}
+fn finish(b: []u8, pos: i64, master: []const u8) -> i64 {
+    let generation = f.word(b,32)+1
+    if generation > 4294967295 { return -1 }
+    f.put(b,12,b.len)
+    f.put(b,32,generation)
+    f.put(b,pos+132,generation)
+    let end = pos+f.word(b,pos)-f.MAC
+    if !f.scan(b) || !p.index_mac(master,b[16..32],b[pos..end],b[end..end+f.MAC]) ||
+       !authentic(b,b[pos..end+f.MAC],master) { return -1 }
+    return b.len
+}
+// AAD excludes the mutable file size, record length, and generations.
+fn wrap_aad(b: []const u8, g: []const u8, dest: []u8) {
+    mem_copy_bytes(dest.ptr,b.ptr,12)
+    mem_copy_bytes(&dest[12],&b[16],16)
+    mem_copy_bytes(&dest[28],&g[4],68)
+}
+fn wrap(b: []const u8, g: []u8, password: []const u8, master: []const u8) -> bool {
+    var key = p.reserve(32)
+    defer p.release(&key)
+    if !ssl.random_bytes(g[40..72]) || !ssl.random_bytes(g[72..84]) ||
+       !p.password_key(password,g[40..72],key) { return false }
+    var aad: [96]u8
+    wrap_aad(b,g,aad[..])
+    return p.gcm(true,key,g[72..84],aad[..],master,g[84..116],g[116..132])
+}
+fn unlock(b: []const u8, index: i64, password: []const u8) -> []u8 {
+    var empty: []u8
+    if !f.scan(b) { return empty }
+    let pos = f.offset(b,index)
+    if pos < 0 { return empty }
+    let g = b[pos..pos+f.word(b,pos)]
+    var key = p.reserve(32)
+    defer p.release(&key)
+    if !p.password_key(password,g[40..72],key) { return empty }
+    var aad: [96]u8
+    wrap_aad(b,g,aad[..])
+    var tag: [16]u8
+    mem_copy_bytes(&tag[0],&g[116],16)
+    var master = p.reserve(32)
+    if !p.gcm(false,key,g[72..84],aad[..],g[84..116],master,tag[..]) ||
+       !authentic(b,g,master) { p.release(&master) }
+    return master
+}
+fn checked(b: []const u8, index: i64, master: []const u8) -> i64 {
+    if master.len != 32 || !f.scan(b) { return -1 }
+    let pos = f.offset(b,index)
+    if pos < 0 || !authentic(b,b[pos..pos+f.word(b,pos)],master) { return -1 }
+    return pos
+}
+// A used length of zero is only valid for explicit new-file creation.
+fn append(b: []u8, used: i64, meta: []const u8, password: []const u8) -> i64 {
+    if used < 0 || used > b.len || meta.len > f.MAX_META { return -1 }
+    var pos = used
+    if used == 0 { pos = f.HEADER }
+    else if !f.scan(b[..used]) || f.word(b,36) >= f.MAX_GROUPS { return -1 }
+    let n = f.GROUP+meta.len+f.MAC
+    if pos+n > b.len || pos+n > f.MAX_FILE { return -1 }
+    if used == 0 {
+        mem_copy_bytes(b.ptr,f.MAGIC,8)
+        f.put(b,8,1)
+        if !ssl.random_bytes(b[16..32]) { return -1 }
+        f.put(b,32,0)
+        f.put(b,36,0)
+    }
+    f.put(b,36,f.word(b,36)+1)
+    let g = b[pos..pos+n]
+    f.put(g,0,n)
+    f.put(g,20,1)
+    f.put(g,24,p.VERSION as i64)
+    f.put(g,28,p.COST as i64)
+    f.put(g,32,p.ITER as i64)
+    f.put(g,36,p.LANES as i64)
+    f.put(g,136,meta.len)
+    f.put(g,140,0)
+    mem_copy_bytes(&g[f.GROUP],meta.ptr,meta.len)
+    var master = p.reserve(32)
+    defer p.release(&master)
+    if !ssl.random_bytes(g[4..20]) || !ssl.random_bytes(master) || !wrap(b,g,password,master) { return -1 }
+    return finish(b[..pos+n],pos,master)
+}
+fn change_password(b: []u8, index: i64, old: []const u8, next: []const u8) -> bool {
+    var master = unlock(b,index,old)
+    defer p.release(&master)
+    if master.len != 32 { return false }
+    let pos = f.offset(b,index)
+    if !wrap(b,b[pos..pos+f.word(b,pos)],next,master) || finish(b,pos,master) != b.len { return false }
+    var reopened = unlock(b,index,next)
+    defer p.release(&reopened)
+    return reopened.len == 32 && ssl.CRYPTO_memcmp(master.ptr,reopened.ptr,32)==0
+}
+// Read one authenticated item. Returns locked bytes containing the length
+// of the content type, the type, then the opaque value. Release after use.
+fn read(b: []const u8, group: i64, index: i64, master: []const u8) -> []u8 {
+    var empty: []u8
+    let pos = checked(b,group,master)
+    if pos < 0 { return empty }
+    let g = b[pos..pos+f.word(b,pos)]
+    let start = f.item(g,index)
+    if start < 0 { return empty }
+    let r = g[start..start+f.word(g,start)]
+    let end = f.ITEM+f.word(r,64)
+    var key = p.reserve(32)
+    defer p.release(&key)
+    if !p.item_key(master,b[16..32],g[4..20],r[20..52],key) { return empty }
+    var tag: [16]u8
+    mem_copy_bytes(&tag[0],&r[r.len-f.TAG],f.TAG)
+    var plain = p.reserve(r.len-end-f.TAG)
+    if !p.gcm(false,key,r[52..64],r[..end],r[end..r.len-f.TAG],plain,tag[..]) {
+        p.release(&plain)
+        return empty
+    }
+    let n = f.word(plain,0)
+    if n < 1 || n > p.CONTENT || n+4 > plain.len || plain.len-n-4 > p.VALUE ||
+       !f.text(plain[4..4+n]) { p.release(&plain) }
+    return plain
+}
+// index -1 inserts in ID order. A replacement preserves the opaque ID.
+// Metadata and input bytes must be independent of the draft.
+fn write(b: []u8, used: i64, group: i64, index: i64, master: []const u8,
+         meta: []const u8, kind: []const u8, value: []const u8) -> i64 {
+    if used < 0 || used > b.len || index < -1 || !f.metadata(meta,null) || kind.len < 1 ||
+       kind.len > p.CONTENT || !f.text(kind) || value.len > p.VALUE { return -1 }
+    let pos = checked(b[..used],group,master)
+    if pos < 0 { return -1 }
+    let g = b[pos..pos+f.word(b,pos)]
+    let count = f.word(g,140)
+    var start = f.GROUP+f.word(g,136)
+    var old = 0
+    var id: [16]u8
+    if index == -1 {
+        if count >= f.MAX_ITEMS || !ssl.random_bytes(id[..]) { return -1 }
+        for i in 0..count {
+            if f.before(id[..],g[start+4..start+20]) { break }
+            start += f.word(g,start)
+        }
+    } else {
+        start = f.item(g,index)
+        if start < 0 { return -1 }
+        old = f.word(g,start)
+        mem_copy_bytes(&id[0],&g[start+4],16)
+    }
+    let end = f.ITEM+meta.len
+    let length = 4+kind.len+value.len
+    let size = end+length+f.TAG
+    let next = used+size-old
+    if next > b.len || next > f.MAX_FILE { return -1 }
+    var plain = p.reserve(length)
+    defer p.release(&plain)
+    if plain.len != length { return -1 }
+    f.put(plain,0,kind.len)
+    mem_copy_bytes(&plain[4],kind.ptr,kind.len)
+    if value.len > 0 { mem_copy_bytes(&plain[4+kind.len],value.ptr,value.len) }
+    let off = pos+start
+    mem_move_bytes(&b[off+size],&b[off+old],used-off-old)
+    f.put(b,pos,g.len+size-old)
+    if index == -1 { f.put(b,pos+140,count+1) }
+    let r = b[off..off+size]
+    f.put(r,0,size)
+    mem_copy_bytes(&r[4],&id[0],16)
+    f.put(r,64,meta.len)
+    mem_copy_bytes(&r[f.ITEM],meta.ptr,meta.len)
+    var key = p.reserve(32)
+    defer p.release(&key)
+    if !ssl.random_bytes(r[20..52]) || !ssl.random_bytes(r[52..64]) ||
+       !p.item_key(master,b[16..32],g[4..20],r[20..52],key) ||
+       !p.gcm(true,key,r[52..64],r[..end],plain,r[end..end+length],r[end+length..]) { return -1 }
+    return finish(b[..next],pos,master)
+}
+fn erase(b: []u8, group: i64, index: i64, master: []const u8) -> i64 {
+    let pos = checked(b,group,master)
+    if pos < 0 { return -1 }
+    let g = b[pos..pos+f.word(b,pos)]
+    let start = f.item(g,index)
+    if start < 0 { return -1 }
+    let size = f.word(g,start)
+    let off = pos+start
+    mem_move_bytes(&b[off],&b[off+size],b.len-off-size)
+    f.put(b,pos,g.len-size)
+    f.put(b,pos+140,f.word(g,140)-1)
+    return finish(b[..b.len-size],pos,master)
+}
