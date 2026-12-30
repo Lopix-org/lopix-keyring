@@ -1,0 +1,198 @@
+// Real Linux-PAM transactions, synthetic accounts, private bus, generated
+// vault. Never select a system PAM service or alter an existing snapshot.
+import login.handoff as h
+import keyring.channel as ch
+import keyring.store as st
+import keyring.disk as d
+import keyring.index as idx
+import keyring.vault as v
+import keyring.format as f
+import keyring.protection as p
+import lopix.service.secrets as sec
+import std.testing
+import std.process
+import std.env
+import std.fs
+import std.mem
+import std.os
+
+struct Conv { talk: fn(i32,*void,*void,*void) -> i32, data: *void }
+struct Links { record: i32, channel: i32 }
+extern "/suite/pam_lopix_keyring.so" fn fixture_bind(bound: *Links)
+extern "libpam.so.0" fn pam_start_confdir(name: *const u8, user: *const u8, conv: *const Conv, dir: *const u8, p: **void) -> i32
+extern "libpam.so.0" fn pam_authenticate(p: *void, flags: i32) -> i32
+extern "libpam.so.0" fn pam_acct_mgmt(p: *void, flags: i32) -> i32
+extern "libpam.so.0" fn pam_open_session(p: *void, flags: i32) -> i32
+extern "libpam.so.0" fn pam_close_session(p: *void, flags: i32) -> i32
+extern "libpam.so.0" fn pam_end(p: *void, status: i32) -> i32
+var asked: bool
+extern "libc.so.6" fn getpid() -> i32
+fn refuse(n: i32, questions: *void, answers: *void, context: *void) -> i32 { asked = true; return 19 }
+
+fn initialize() -> bool {
+    var store: st.Vault
+    defer st.close(&store)
+    if !st.open(&store) || store.damaged || store.used!=0 { return false }
+    var meta: [32]u8
+    var pos = 0
+    if !idx.append(meta[..],&pos,"Login"[..]) { return false }
+    f.put(meta[..],pos,1)
+    pos += 4
+    if !idx.append(meta[..],&pos,"default"[..]) { return false }
+    let n = v.append(store.draft,0,meta[..pos],"synthetic"[..])
+    if n<=0 { return false }
+    var key = v.unlock(store.draft[..n],0,"synthetic"[..])
+    defer p.release(&key)
+    return key.len==32 && st.commit(&store,n,0,key)==null
+}
+fn record() -> i32 {
+    let parent = st.parent_dir()
+    if parent<0 { return -1 }
+    defer os_close(parent as i64)
+    let dir = d.openat(parent,"keyring",d.DIR,0)
+    if dir<0 { return -1 }
+    defer os_close(dir as i64)
+    if d.inspect(dir,true)!=0 { return -1 }
+    return d.openat(dir,d.NAME,d.FILE,0)
+}
+fn check_frames() -> bool {
+    var store: st.Vault
+    defer st.close(&store)
+    if !st.open(&store) { return false }
+    var frame = p.reserve(h.SIZE)
+    defer p.release(&frame)
+    let fd = record()
+    if fd<0 { return false }
+    defer os_close(fd as i64)
+    if !h.prepare(fd,"synthetic"[..],frame) { return false }
+    frame[32] ^= 1
+    test_expect(!h.accept(&store,frame),"reject changed generation")
+    frame[32] ^= 1
+    frame[16] ^= 1
+    test_expect(!h.accept(&store,frame),"reject wrong file identity")
+    frame[16] ^= 1
+    frame[h.PREFIX] ^= 1
+    test_expect(!h.accept(&store,frame),"index must authenticate before publishing the key")
+    frame[h.PREFIX] ^= 1
+    return h.accept(&store,frame) && !h.accept(&store,frame)
+}
+fn launch(path: *const u8, pipe: i32, child: *ch.Child) -> bool {
+    var pair: [2]i32
+    if ch.socketpair(1,0x80005,0,&pair[0])!=0 { return false }
+    defer os_close(pair[1] as i64)
+    let opts = ProcOpts { stdin_mode:PROC_STDIO_FD,stdin_fd:pair[1] as i64,stdout_mode:PROC_STDIO_FD,stdout_fd:pipe as i64 }
+    let argv = [path]
+    child.process = proc_spawn(argv[..],&opts)
+    if child.process==null { os_close(pair[0] as i64); return false }
+    child.fd = pair[0]
+    return true
+}
+fn received(fd: i32, byte: u8) -> bool {
+    var b: u8
+    return ch.ready(fd,3000) && ch.recv(fd,&b,1,0x60)==1 && b==byte
+}
+fn state(result: sec.Result) -> bool {
+    var c: sec.Client
+    defer sec.release(&c)
+    if !sec.status(&c,sec.Policy.Silent) { return false }
+    let end = os_clock_ns()+3000000000
+    while c.result==sec.Result.Pending && os_clock_ns()<end {
+        if sec.dispatch(&c)==0 { os_sleep_ms(2) }
+    }
+    return c.result==result
+}
+fn daemon(fd: i32, offered: bool) -> bool {
+    var c: ch.Child
+    if !launch("/suite/login_provider",fd,&c) { return false }
+    defer ch.stop(&c)
+    var result = sec.Result.Locked
+    if offered { result = sec.Result.Ok }
+    if !received(c.fd,'R') || !ch.tell(c.fd,'A') || !received(c.fd,'A') ||
+       !state(result) || !ch.tell(c.fd,'L') || !received(c.fd,'L') || !state(sec.Result.Locked) ||
+       !ch.tell(c.fd,'A') || !received(c.fd,'A') || !state(sec.Result.Locked) { return false }
+    return true
+}
+fn transaction(mode: *const u8) -> bool {
+    let unplugged = str_equal(mode,"uninstalled")
+    let nohelper = str_equal(mode,"missing") || unplugged
+    let denied = str_equal(mode,"denied")
+    let account = str_equal(mode,"account")
+    let expired = str_equal(mode,"expired")
+    let logout = str_equal(mode,"logout")
+    let use = str_equal(mode,"ok")
+    var pair: [2]i32
+    if ch.socketpair(1,0x80005,0,&pair[0])!=0 { return false }
+    defer os_close(pair[1] as i64)
+    if !h.created_by(pair[1],getpid(),d.getuid()) || h.created_by(pair[1],getpid(),d.getuid()+1) ||
+       h.created_by(pair[1],h.getppid(),d.getuid()) { os_close(pair[0] as i64); return false }
+    var helper: ch.Child
+    defer ch.stop(&helper)
+    helper.fd = -1
+    if !nohelper && !launch("/suite/lopix-keyring-login",pair[0],&helper) {
+        os_close(pair[0] as i64)
+        return false
+    }
+    os_close(pair[0] as i64)
+    let vault = record()
+    if vault<0 { return false }
+    defer os_close(vault as i64)
+    let conv = Conv { talk:refuse }
+    var service: *const u8 = "lopix-fixture"
+    if unplugged { service = "lopix-no-plugin" }
+    var handle: *void
+    if pam_start_confdir(service,mode,&conv,"/suite",&handle)!=0 { return false }
+    var links = Links { record:vault,channel:helper.fd }
+    if !unplugged { fixture_bind(&links) }
+    defer fixture_bind(null)
+    var rc = pam_authenticate(handle,0)
+    defer { if handle!=null { pam_end(handle,rc) } }
+    if denied { return rc==7 && !ch.ready(pair[1],0) }
+    if rc!=0 { return false }
+    rc = pam_acct_mgmt(handle,0)
+    if account { return rc==6 && !ch.ready(pair[1],0) }
+    if rc!=0 { return false }
+    rc = pam_open_session(handle,0)
+    if rc!=0 { return false }
+    if use || expired || logout {
+        if !received(helper.fd,'R') { return false }
+    } else {
+        // A failed preparation must never cause a candidate to be sent.
+        if !nohelper && ch.ready(helper.fd,30) { return false }
+        ch.stop(&helper)
+        links.channel = -1
+    }
+    if expired && !ch.ready(pair[1],(h.WAIT_MS+1000) as i32) { return false }
+    if logout && (pam_close_session(handle,0)!=0 || !ch.ready(pair[1],1000)) { return false }
+    if !daemon(pair[1],use) { return false }
+    if use && !daemon(pair[1],false) { return false }
+    if !logout && pam_close_session(handle,0)!=0 { return false }
+    let done = pam_end(handle,0)
+    handle = null
+    return done==0
+}
+fn rewrap() -> bool {
+    var store: st.Vault
+    defer st.close(&store)
+    if !st.open(&store) || store.used==0 { return false }
+    mem_copy_bytes(store.draft.ptr,store.snapshot.ptr,store.used)
+    let draft = store.draft[..store.used]
+    if !v.change_password(draft,0,"synthetic"[..],"changed-fixture"[..]) { return false }
+    var key = v.unlock(draft,0,"changed-fixture"[..])
+    defer p.release(&key)
+    return st.commit(&store,store.used,0,key)==null
+}
+fn main() -> i64 {
+    var home: [256]u8
+    if !env_has("LOPIX_KEYRING_TEST") || !env_has("DBUS_SESSION_BUS_ADDRESS") || env_has("DISPLAY") ||
+       env_has("XDG_DATA_HOME") || env_get("HOME",home[..])!=9 || !str_equal(&home[0],"/tmp/home") ||
+       d.getuid()==0 || !p.protect_process() || !fs_exists("/suite/login") { return 2 }
+    let _ = env_unset("LD_PRELOAD")
+    if !initialize() { return 3 }
+    test_expect(check_frames(),"accept only a valid, unused current offer")
+    for mode in ["ok" as *const u8,"denied","account","passwordless","wrong","missing","expired","logout","uninstalled"] {
+        test_expect(transaction(mode),mode)
+    }
+    test_expect(rewrap() && transaction("changed"),"changed password leaves successful login locked")
+    test_expect(!asked,"login integration never prompts")
+    return test_finish()
+}

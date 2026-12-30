@@ -1,0 +1,102 @@
+// K5 private integration candidate. These functions accept only pre-opened
+// descriptors. There is no IPC listener or user-supplied peer address.
+// The launcher is responsible for enrolling the service, authenticating
+// both executables and the graphical session, and passing the exact FDs.
+import keyring.channel as ch
+import keyring.disk as d
+import keyring.format as f
+import keyring.protection as p
+import keyring.store as st
+import keyring.vault as v
+import lopix.service.secret_crypto as ssl
+import std.os
+import std.mem
+
+const PREFIX = f.HEADER+f.GROUP
+const SIZE = PREFIX+32
+const WAIT_MS = 1500
+struct Peer { pid: i32, uid: u32, gid: u32 }
+extern "libc.so.6" fn getppid() -> i32
+extern "libc.so.6" fn getsid(pid: i32) -> i32
+struct Time { seconds: i64, nanos: i64 }
+extern "libc.so.6" fn clock_gettime(id: i32, t: *Time) -> i32
+fn now() -> i64 {
+    var t: Time
+    if clock_gettime(7,&t)!=0 { return -1 } // CLOCK_BOOTTIME includes suspend.
+    return t.seconds*1000+t.nanos/1000000
+}
+fn created_by(fd: i32, pid: i32, uid: u32) -> bool {
+    var peer: Peer
+    var n = sizeof(Peer) as u32
+    if pid<=1 || uid==0 || !ch.local(fd) ||
+       ch.getsockopt(fd,1,17,&peer,&n)!=0 || n!=sizeof(Peer) as u32 { return false }
+    let sid = getsid(pid)
+    return peer.pid==pid && peer.uid==uid && sid>0 && sid==getsid(0)
+}
+fn record(fd: i32, b: []u8) -> bool {
+    let n = d.inspect(fd,false)
+    if n<PREFIX+8+f.MAC || b.len!=PREFIX { return false }
+    var pos = 0
+    while pos<PREFIX {
+        let k = os_read(fd as i64,&b[pos],PREFIX-pos)
+        if k<=0 { return false }
+        pos += k
+    }
+    let g = b[f.HEADER..]
+    return f.same(b[..8],f.MAGIC[..]) && f.word(b,8)==1 && f.word(b,12)==n &&
+        f.word(b,36)>0 && f.word(b,36)<=f.MAX_GROUPS && f.profile(g) &&
+        f.word(g,132)>0 && f.word(g,132)<=f.word(b,32) && f.word(g,136)<=f.MAX_META &&
+        f.word(g,140)<=f.MAX_ITEMS && f.word(g,0)>=f.GROUP+f.MAC+8 &&
+        f.word(g,0)<=n-f.HEADER && d.inspect(fd,false)==n
+}
+// Run only in the session-open callback after account checks. The input
+// never crosses the socket. The caller wipes its own buffer before returning.
+fn prepare(fd: i32, pass: []const u8, frame: []u8) -> bool {
+    ssl.wipe(frame)
+    if frame.len!=SIZE || !record(fd,frame[..PREFIX]) { return false }
+    let g = frame[f.HEADER..PREFIX]
+    var wrapping = p.reserve(32)
+    defer p.release(&wrapping)
+    if !p.password_key(pass,g[40..72],wrapping) { return false }
+    var aad: [96]u8
+    v.wrap_aad(frame,g,aad[..])
+    return p.gcm(false,wrapping,g[72..84],aad[..],g[84..116],frame[PREFIX..],g[116..132])
+}
+// The helper only retains a single fixed-sized authenticated-key candidate.
+// A closed control socket means logout or transaction failure. A malformed
+// message consumes the offer. Do not retry or issue another reply.
+fn relay(control: i32, client: i32, creator: i32, uid: u32) -> bool {
+    if !created_by(control,creator,uid) || !created_by(client,creator,uid) { return false }
+    var frame = p.reserve(SIZE)
+    defer p.release(&frame)
+    if frame.len!=SIZE || !ch.ready(control,3000) ||
+       ch.recv(control,frame.ptr,SIZE,0x60)!=SIZE { return false }
+    let born = now()
+    if born<0 || !ch.tell(control,'R') { return false }
+    var watch: [2]ch.Poll
+    watch[0] = ch.Poll {fd:control,events:1}
+    watch[1] = ch.Poll {fd:client,events:1}
+    if ch.poll(&watch[0],2,WAIT_MS)<=0 || watch[0].revents!=0 || watch[1].revents!=1 { return false }
+    var request: u8
+    let finish = now()
+    return finish>=born && finish-born<WAIT_MS && ch.recv(client,&request,1,0x60)==1 &&
+        request=='K' && created_by(client,creator,uid) && !ch.ready(control,0) &&
+        ch.send(client,frame.ptr,SIZE,0x4040)==SIZE
+}
+fn accept(s: *st.Vault, frame: []const u8) -> bool {
+    let b = st.data(s)
+    if s.damaged || s.busy || s.keys[0].len!=0 || frame.len!=SIZE || b.len<PREFIX ||
+       !f.same(b[..PREFIX],frame[..PREFIX]) || !d.current(&s.writer) ||
+       !d.matches(s.writer.dir,d.NAME,b) || v.checked(b,0,frame[PREFIX..])<0 { return false }
+    var key = p.reserve(32)
+    if key.len!=32 { return false }
+    mem_copy_bytes(key.ptr,&frame[PREFIX],32)
+    s.keys[0] = key
+    return true
+}
+fn receive(s: *st.Vault, fd: i32, creator: i32, uid: u32) -> bool {
+    if !created_by(fd,creator,uid) || !ch.tell(fd,'K') || !ch.ready(fd,500) { return false }
+    var frame = p.reserve(SIZE)
+    defer p.release(&frame)
+    return frame.len==SIZE && ch.recv(fd,frame.ptr,SIZE,0x60)==SIZE && accept(s,frame)
+}

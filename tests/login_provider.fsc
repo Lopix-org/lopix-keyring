@@ -1,0 +1,21 @@
+import login.handoff as h
+import keyring.provider as daemon
+import keyring.channel as ch
+import keyring.disk as d
+import std.env
+import std.fs
+import std.os
+fn main() -> i64 {
+    if !env_has("LOPIX_KEYRING_TEST") || !fs_exists("/suite/login") { return 2 }
+    var a: daemon.Provider
+    defer daemon.release(&a)
+    let rc = daemon.acquire(&a,"/suite/prompt")
+    if rc!=0 { return rc }
+    var command: u8
+    if !ch.ready(0,3000) || ch.recv(0,&command,1,0x60)!=1 || command!='A' { return 3 }
+    h.receive(&a.vault,1,h.getppid(),d.getuid())
+    os_close(1)
+    a.prompt.allowed = true
+    if !ch.tell(0,'A') { return 4 }
+    return daemon.dispatch(&a)
+}

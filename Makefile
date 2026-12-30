@@ -15,6 +15,7 @@ LIBS = build/libs-$(LOPIX_LIBS_REV)-$(CRYPTO_ABI)$(if $(LIBS_SOURCE),-export)
 FLAGS = -O2 --memory=$(MEMORY) --mem-warnings-as-errors --mem-strict-static -Wmem-unchecked-alloc
 COMPILE = $(FICSHC) -I src -I $(LIBS)/src -I $(FICSH_ROOT) $(FLAGS)
 MODS = $(wildcard src/keyring/*.fsc)
+LOGIN_MODS = $(wildcard src/login/*.fsc)
 unexport DISPLAY XAUTHORITY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS SSH_AUTH_SOCK
 # Optional extracted distro userspace. No host libraries are mounted when set.
 TARGET_ROOT ?=
@@ -53,6 +54,22 @@ $(OUT)/transfer: $(LIBS)/ready | $(OUT)
 	$(COMPILE) $(LIBS)/tests/service/transfer.fsc -o $@
 $(OUT)/pam_probe.so: tests/pam_probe.fsc Makefile | $(OUT)
 	$(FICSHC) -I $(FICSH_ROOT) $(FLAGS) --shared $< -o $@
+# Login test fixtures are never part of 'all' or an installation target.
+.PHONY: login login-test
+$(OUT)/pam_lopix_keyring.so: tests/login_module.fsc $(LOGIN_MODS) $(MODS) $(LIBS)/ready | $(OUT)
+	$(COMPILE) --shared $< -o $@
+$(OUT)/login_auth.so: tests/login_auth.fsc $(LIBS)/ready | $(OUT)
+	$(COMPILE) --shared $< -o $@
+$(OUT)/lopix-keyring-login: tests/login_helper.fsc $(LOGIN_MODS) $(MODS) $(LIBS)/ready | $(OUT)
+	$(COMPILE) $< -o $@
+$(OUT)/login $(OUT)/login_provider: $(LOGIN_MODS)
+login: $(OUT)/pam_lopix_keyring.so $(OUT)/login_auth.so $(OUT)/lopix-keyring-login $(OUT)/login_provider $(OUT)/login
+	printf '%s\n' 'auth required /suite/login_auth.so' 'auth optional /suite/pam_lopix_keyring.so' \
+	 'account required /suite/login_auth.so' 'session required /suite/login_auth.so' \
+	 'session optional /suite/pam_lopix_keyring.so' >$(OUT)/lopix-fixture
+	sed '/pam_lopix_keyring/d' $(OUT)/lopix-fixture >$(OUT)/lopix-no-plugin
+login-test: login
+	$(PRIVATE) dbus-run-session -- /suite/login
 $(OUT)/%: tests/%.fsc $(MODS) $(LIBS)/ready | $(OUT)
 	$(COMPILE) $< -o $@
 transfer: $(OUT)/transfer

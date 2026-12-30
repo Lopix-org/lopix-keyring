@@ -15,7 +15,7 @@ import std.env
 import std.os
 import std.mem
 
-struct Provider { vault: st.Vault, pool: *ss.Pool, prompt: prompts.Request, bus: *void, lost: bool }
+struct Provider { vault: st.Vault, pool: *ss.Pool, prompt: prompts.Request, bus: *void, lost: bool, resident: []u8 }
 extern "libsystemd.so.0" fn sd_bus_flush(bus: *void) -> i32
 extern "libc.so.6" fn close_range(first: u32, last: u32, flags: i32) -> i32
 extern "libsystemd.so.0" fn sd_bus_get_unique_name(bus: *void, name: **const u8) -> i32
@@ -200,29 +200,40 @@ fn lifecycle(a: *Provider) -> bool {
     } else { return false }
     return ch.tell(0,op)
 }
-fn run(program: *const u8) -> i64 {
+fn acquire(a: *Provider, program: *const u8) -> i64 {
     if !ch.local(0) || !env_has("DBUS_SESSION_BUS_ADDRESS") || d.getuid()==0 || !p.protect_process() { return 2 }
     if close_range(3,~0u32,4)!=0 { return 2 } // CLOSE_RANGE_CLOEXEC
     // Publish libc environ to std.process before spawning a prompt. Its
     // Linux fallback reads procfs, unavailable after PR_SET_DUMPABLE=0.
     let _ = env_unset("LD_PRELOAD")
-    var a: Provider
-    var pool = p.reserve(sizeof(ss.Pool))
-    defer p.release(&pool)
-    if pool.len==0 { return 3 }
-    a.pool = pool.ptr as *ss.Pool
+    a.resident = p.reserve(sizeof(ss.Pool))
+    if a.resident.len==0 { return 3 }
+    a.pool = a.resident.ptr as *ss.Pool
     a.prompt.program = program
-    defer st.close(&a.vault)
     if !st.open(&a.vault) || sd.sd_bus_open_user(&a.bus)<0 { return 3 }
-    defer sd.sd_bus_close_unref(a.bus)
-    defer prompts.cancel(&a.prompt,&a.vault,null)
-    if w.sd_bus_add_match(a.bus,null,"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus'",owner_change,&a)<0 ||
+    if w.sd_bus_add_match(a.bus,null,"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus'",owner_change,a)<0 ||
        w.sd_bus_request_name(a.bus,w.SERVICE,0)<=0 { return 4 }
     if !ch.tell(0,'R') { return 5 }
+    return 0
+}
+fn release(a: *Provider) {
+    prompts.cancel(&a.prompt,&a.vault,null)
+    if a.bus!=null { sd.sd_bus_close_unref(a.bus) }
+    st.close(&a.vault)
+    p.release(&a.resident)
+}
+fn run(program: *const u8) -> i64 {
+    var a: Provider
+    defer release(&a)
+    let rc = acquire(&a,program)
+    if rc!=0 { return rc }
+    return dispatch(&a)
+}
+fn dispatch(a: *Provider) -> i64 {
     var dispatches = 0
     while !a.lost && !a.vault.interrupted {
         if ch.ready(0,0) {
-            if !lifecycle(&a) { return 0 }
+            if !lifecycle(a) { return 0 }
             continue
         }
         var m: *void
@@ -230,7 +241,7 @@ fn run(program: *const u8) -> i64 {
         if rc<0 { return 6 }
         if m!=null {
             defer sd.sd_bus_message_unref(m)
-            if !handle(&a,m) { return 7 }
+            if !handle(a,m) { return 7 }
         }
         dispatches += 1
         if rc>0 && dispatches<16 { continue }

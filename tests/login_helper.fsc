@@ -1,0 +1,12 @@
+import login.handoff as h
+import keyring.protection as p
+import keyring.disk as d
+import std.env
+import std.fs
+
+fn main() -> i64 {
+    if d.getuid()==0 || d.getuid()!=d.geteuid() || !env_has("LOPIX_KEYRING_TEST") ||
+       !fs_exists("/suite/login") || !p.protect_process() { return 2 }
+    if !h.relay(0,1,h.getppid(),d.getuid()) { return 3 }
+    return 0
+}

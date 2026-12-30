@@ -1,0 +1,58 @@
+// A private ABI and lifecycle test module. No PAM_AUTHTOK access. Only the
+// test login driver can attach the transaction's private pair of descriptors.
+import login.transaction as t
+import keyring.channel as ch
+import keyring.disk as d
+import std.env
+import std.mem
+
+struct Links { record: i32, channel: i32 }
+const BINDING = "lopix-keyring.fixture-fds"
+fn detached(pam: *void, data: *void, status: i32) {}
+// Single-threaded fixture only. Consume the test driver's references
+// on entry into PAM, where pam_set_data is permitted.
+var incoming: *Links
+@export
+fn fixture_bind(bound: *Links) { incoming = bound }
+fn links(pam: *void) -> *Links {
+    var value: *void
+    if t.pam_get_data(pam,BINDING,&value)!=0 { return null }
+    return value as *Links
+}
+fn active(pam: *void) -> bool {
+    var service: *const u8
+    return d.geteuid()!=0 && d.geteuid()==d.getuid() && env_has("LOPIX_KEYRING_TEST") &&
+        t.pam_get_item(pam,1,&service)==0 && service!=null && str_equal(service,"lopix-fixture")
+}
+@export
+fn pam_sm_authenticate(pam: *void, flags: i32, argc: i32, argv: **const u8) -> i32 {
+    if !active(pam) { return t.IGNORE }
+    if incoming==null { return t.IGNORE }
+    let fd = incoming
+    incoming = null
+    if t.pam_set_data(pam,BINDING,fd,detached)!=0 { return t.IGNORE }
+    var mode: *const u8
+    if t.pam_get_item(pam,2,&mode)!=0 || mode==null { return t.IGNORE }
+    t.discard(pam)
+    if str_equal(mode,"wrong") { t.remember(pam,"unrelated"[..]) }
+    else if !str_equal(mode,"passwordless") { t.remember(pam,"synthetic"[..]) }
+    return t.IGNORE
+}
+@export
+fn pam_sm_setcred(pam: *void, flags: i32, argc: i32, argv: **const u8) -> i32 { return t.IGNORE }
+@export
+fn pam_sm_open_session(pam: *void, flags: i32, argc: i32, argv: **const u8) -> i32 {
+    if !active(pam) { return t.IGNORE }
+    let fd = links(pam)
+    if fd==null { t.discard(pam) }
+    else { t.offer(pam,fd.record,fd.channel) }
+    return t.IGNORE
+}
+@export
+fn pam_sm_close_session(pam: *void, flags: i32, argc: i32, argv: **const u8) -> i32 {
+    if !active(pam) { return t.IGNORE }
+    t.discard(pam)
+    let fd = links(pam)
+    if fd!=null { ch.tell(fd.channel,'Q') }
+    return t.IGNORE
+}

@@ -1,0 +1,60 @@
+// Linux-PAM transaction state. The module never prompts, authenticates,
+// changes a password, or changes process-wide login manager settings.
+import keyring.protection as p
+import keyring.channel as ch
+import keyring.format as f
+import login.handoff as h
+import lopix.service.secret_crypto as ssl
+import std.mem
+
+const IGNORE = 25i32
+const LABEL = "lopix-keyring.private-transaction.v1"
+const CAP = 4100
+extern "libpam.so.0" fn pam_set_data(pam: *void, name: *const u8, data: *void,
+    cleanup: fn(*void,*void,i32)) -> i32
+extern "libpam.so.0" fn pam_get_data(pam: *void, name: *const u8, data: **void) -> i32
+extern "libpam.so.0" fn pam_get_item(pam: *void, item: i32, data: **const u8) -> i32
+
+fn clear(pam: *void, data: *void, status: i32) {
+    if data==null { return }
+    let ptr = data as *u8
+    var bytes = ptr[0..CAP]
+    p.release(&bytes)
+}
+fn pending(pam: *void) -> *u8 {
+    var data: *void
+    if pam_get_data(pam,LABEL,&data)!=0 { return null }
+    return data as *u8
+}
+fn discard(pam: *void) {
+    let ptr = pending(pam)
+    if ptr!=null {
+        ssl.wipe(ptr[0..CAP])
+        pam_set_data(pam,LABEL,null,clear)
+    }
+}
+fn remember(pam: *void, pass: []const u8) -> bool {
+    discard(pam)
+    if pass.len==0 || pass.len>4096 { return false }
+    var bytes = p.reserve(CAP)
+    if bytes.len!=CAP { return false }
+    f.put(bytes,0,pass.len)
+    mem_copy_bytes(&bytes[4],pass.ptr,pass.len)
+    if pam_set_data(pam,LABEL,bytes.ptr,clear)!=0 {
+        p.release(&bytes)
+        return false
+    }
+    return true
+}
+fn offer(pam: *void, record: i32, channel: i32) -> bool {
+    defer discard(pam)
+    let ptr = pending(pam)
+    if ptr==null || record<0 || !ch.local(channel) { return false }
+    let bytes = ptr[0..CAP]
+    let n = f.word(bytes,0)
+    if n==0 || n>4096 { return false }
+    var frame = p.reserve(h.SIZE)
+    defer p.release(&frame)
+    return h.prepare(record,bytes[4..4+n],frame) &&
+        ch.send(channel,frame.ptr,h.SIZE,0x4040)==h.SIZE
+}
