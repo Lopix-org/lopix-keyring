@@ -1,4 +1,4 @@
-// Optional greetd session helper. The only channel on entry is fd 0,
+// Optional login session helper. The only channel on entry is fd 0,
 // inherited from the privileged PAM worker. No password passes through it.
 import keyring.channel as ch
 import keyring.disk as d
@@ -19,7 +19,7 @@ var stopping: i32
 extern "libc.so.6" fn signal(number: i32, handler: fn(i32)) -> *void
 fn cancelled(sig: i32) { @atomic_store(&stopping,1,relaxed) }
 
-struct Manager { session: seat.Session, leader: i32, pidfd: i32, born: i64 }
+struct Manager { session: seat.Session, leader: i32, pidfd: i32, born: i64, activated: bool }
 extern "libsystemd.so.0" fn sd_session_get_leader(id: *const u8, pid: *i32) -> i32
 extern "libc.so.6" fn umask(mask: u32) -> u32
 extern "libc.so.6" fn bind(fd: i32, address: *const seat.Address, len: u32) -> i32
@@ -35,16 +35,18 @@ fn pin(fd: i32) -> i32 {
     if ch.getsockopt(fd,1,77,&ref,&n)!=0 || n!=4 { return -1 }
     return ref
 }
-fn valid(m: *const Manager) -> bool {
+fn valid(m: *Manager) -> bool {
     var leader: i32
-    return @atomic_load(&stopping,relaxed)==0 && seat.active(&m.session) && sd_session_get_leader(&m.session.name[0],&leader)==0 &&
+    return @atomic_load(&stopping,relaxed)==0 && seat.matching(&m.session) &&
+        seat.preparing(m.session.manager,seat.sd_session_is_active(&m.session.name[0]),&m.activated) &&
+        sd_session_get_leader(&m.session.name[0],&leader)==0 &&
         leader==m.leader && seat.member(&m.session,leader) &&
-        id.executable(leader,id.GREETD) && seat.quiet(m.pidfd) &&
+        id.executable(leader,id.manager_binary(m.session.manager)) && seat.quiet(m.pidfd) &&
         seat.quiet(0) && seat.within(m.born,LIFETIME_MS)
 }
 // Always give revocation priority over client traffic. A second request,
 // a closed control channel or a dead transaction leader ends the offer.
-fn wait(m: *const Manager, fd: i32, bound: i32) -> bool {
+fn wait(m: *Manager, fd: i32, bound: i32) -> bool {
     var poll: [3]ch.Poll
     poll[0] = ch.Poll {fd:0,events:1}
     poll[1] = ch.Poll {fd:m.pidfd,events:1}
@@ -59,10 +61,10 @@ fn wait(m: *const Manager, fd: i32, bound: i32) -> bool {
         if remain<250 { ms = remain as i32 }
         let n = ch.poll(&poll[0],3,ms)
         if n<0 || poll[0].revents!=0 || poll[1].revents!=0 || !valid(m) { return false }
-        if n>0 { return poll[2].revents==1 && h.now()<deadline }
+        if n>0 { return m.activated && poll[2].revents==1 && h.now()<deadline }
     }
 }
-fn offer(m: *const Manager) -> bool {
+fn offer(m: *Manager) -> bool {
     let s = &m.session
     var prefix: [h.PREFIX]u8
     if !reader.read(s.uid,prefix[..]) || !valid(m) || !seat.directory("/run") { return false }
@@ -100,20 +102,21 @@ fn offer(m: *const Manager) -> bool {
     var request: u8
     return wait(m,client,250) && ch.recv(client,&request,1,0x60)==1 && request=='K' &&
         seat.member(s,peer.pid) && id.executable(peer.pid,id.DAEMON) &&
-        valid(m) && seat.quiet(ref) && seat.quiet(client) &&
+        valid(m) && m.activated && seat.quiet(ref) && seat.quiet(client) &&
         ch.send(client,frame.ptr,h.SIZE,0x4040)==h.SIZE
 }
 fn main() -> i64 {
     var parent: h.Peer
     if d.getuid()!=0 || d.geteuid()!=0 || !p.protect_process() ||
        !id.executable(reader.getpid(),id.HELPER) || !seat.peer(0,0,&parent) ||
-       h.getppid()!=parent.pid || !id.executable(parent.pid,id.GREETD) { return 1 }
+       h.getppid()!=parent.pid { return 1 }
     var m = Manager { pidfd:pin(0), leader:parent.pid, born:h.now() }
     if m.pidfd<0 { return 1 }
     defer os_close(m.pidfd as i64)
     var uid: u32
     if m.born<0 || !ch.ready(0,1000) || ch.recv(0,&uid as *u8,4,0x60)!=4 ||
-       !seat.identify(&m.session,uid) || !valid(&m) { return 1 }
+       !seat.identify(&m.session,uid) || !valid(&m) ||
+       (m.session.manager==id.Manager.Sddm && !seat.lopix(&m.session,true)) { return 1 }
     // Reap the short-lived spawn in PAM. The relay itself is reaped by
     // the system subreaper and exits on control EOF or the leader's death.
     let child = reader.fork()

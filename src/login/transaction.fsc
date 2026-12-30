@@ -67,7 +67,7 @@ fn clear(pam: *void, data: *void, status: i32) {
     let s = data as *State
     finish(s)
     // Only pam_end can retire a still-pending handle. This is the last
-    // action of the enrolled greetd worker before it exits. The system
+    // action of the enrolled login worker before it exits. The system
     // subreaper takes over a child still in uninterruptible kernel sleep.
     if s.owner==getpid() && s.relay.pidfd>2 { os_close(s.relay.pidfd as i64) }
     let ptr = data as *u8

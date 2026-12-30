@@ -3,6 +3,7 @@
 import keyring.channel as ch
 import keyring.disk as d
 import login.handoff as h
+import login.identity as id
 import std.dynlib
 import std.mem
 
@@ -10,7 +11,10 @@ const DIRECTORY = "/run/lopix-keyring"
 const PREFIX = "/run/lopix-keyring/session-"
 const FLAGS = 0x80805 // SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC
 struct Address { family: u16, path: [108]u8 }
-struct Session { name: [32]u8, uid: u32, address: Address, release: extern fn(*void) }
+struct Session {
+    name: [32]u8, uid: u32, manager: id.Manager, vt: u32,
+    address: Address, release: extern fn(*void)
+}
 extern "libsystemd.so.0" fn sd_pid_get_session(pid: i32, session: **u8) -> i32
 extern "libsystemd.so.0" fn sd_session_is_active(id: *const u8) -> i32
 extern "libsystemd.so.0" fn sd_session_is_remote(id: *const u8) -> i32
@@ -19,6 +23,8 @@ extern "libsystemd.so.0" fn sd_session_get_vt(id: *const u8, vt: *u32) -> i32
 extern "libsystemd.so.0" fn sd_session_get_seat(id: *const u8, seat: **u8) -> i32
 extern "libsystemd.so.0" fn sd_session_get_class(id: *const u8, class: **u8) -> i32
 extern "libsystemd.so.0" fn sd_session_get_service(id: *const u8, service: **u8) -> i32
+extern "libsystemd.so.0" fn sd_session_get_desktop(id: *const u8, desktop: **u8) -> i32
+extern "libsystemd.so.0" fn sd_session_get_type(id: *const u8, kind: **u8) -> i32
 extern "libc.so.6" fn socket(domain: i32, kind: i32, proto: i32) -> i32
 
 fn address(s: *Session, name: *const u8) -> bool {
@@ -41,7 +47,35 @@ fn member(s: *const Session, pid: i32) -> bool {
     defer s.release(name)
     return str_equal(&s.name[0],name)
 }
-fn active(s: *const Session) -> bool {
+fn allowed_vt(manager: id.Manager, vt: u32) -> bool {
+    if manager==id.Manager.Greetd { return vt==1 }
+    // SDDM allocates a free Linux VT for each graphical login.
+    return manager==id.Manager.Sddm && vt>=1 && vt<=63
+}
+// SDDM switches the user's VT only after PAM open_session returns. The
+// root relay may prepare while waiting for that first activation, never
+// accept a request before it, and must cancel if activation is lost.
+fn preparing(manager: id.Manager, state: i32, activated: *bool) -> bool {
+    if manager==id.Manager.Unknown { return false }
+    if state>0 { *activated = true; return true }
+    return state==0 && manager==id.Manager.Sddm && !*activated
+}
+// SDDM starts the standalone session from wayland-sessions. After PAM
+// returns, Lopix takes the VT and libseat changes this same session to X11.
+fn eligible_desktop(desktop: *const u8, kind: *const u8, initial: bool) -> bool {
+    return str_equal(desktop,"LOPIX") &&
+        (str_equal(kind,"wayland") || (!initial && str_equal(kind,"x11")))
+}
+fn lopix(s: *const Session, initial: bool) -> bool {
+    var desktop: *u8
+    var kind: *u8
+    if sd_session_get_desktop(&s.name[0],&desktop)<0 || desktop==null { return false }
+    defer s.release(desktop)
+    if sd_session_get_type(&s.name[0],&kind)<0 || kind==null { return false }
+    defer s.release(kind)
+    return eligible_desktop(desktop,kind,initial)
+}
+fn matching(s: *const Session) -> bool {
     let name = &s.name[0]
     var owner: u32
     var vt: u32
@@ -50,13 +84,16 @@ fn active(s: *const Session) -> bool {
     var class: *u8
     if sd_session_get_service(name,&service)<0 || service==null { return false }
     defer s.release(service)
-    if !str_equal(service,"greetd") || sd_session_get_seat(name,&seat)<0 || seat==null { return false }
+    if id.manager(service)!=s.manager || sd_session_get_seat(name,&seat)<0 || seat==null { return false }
     defer s.release(seat)
     if !str_equal(seat,"seat0") || sd_session_get_class(name,&class)<0 || class==null { return false }
     defer s.release(class)
-    return str_equal(class,"user") && sd_session_get_vt(name,&vt)==0 && vt==1 &&
+    return str_equal(class,"user") && sd_session_get_vt(name,&vt)==0 && vt==s.vt &&
         sd_session_get_uid(name,&owner)==0 && owner==s.uid &&
-        sd_session_is_remote(name)==0 && sd_session_is_active(name)>0
+        sd_session_is_remote(name)==0 && (s.manager!=id.Manager.Sddm || lopix(s,false))
+}
+fn active(s: *const Session) -> bool {
+    return matching(s) && sd_session_is_active(&s.name[0])>0
 }
 fn identify(s: *Session, uid: u32) -> bool {
     // sd-login allocates its returned strings inside libsystemd. Use
@@ -69,7 +106,11 @@ fn identify(s: *Session, uid: u32) -> bool {
     if uid<1000 || uid>59999 || sd_pid_get_session(0,&name)<0 || name==null { return false }
     defer s.release(name)
     s.uid = uid
-    return address(s,name) && active(s)
+    var service: *u8
+    if !address(s,name) || sd_session_get_service(name,&service)<0 || service==null { return false }
+    defer s.release(service)
+    s.manager = id.manager(service)
+    return sd_session_get_vt(name,&s.vt)==0 && allowed_vt(s.manager,s.vt)
 }
 fn directory(path: *const u8) -> bool {
     var st: d.Info

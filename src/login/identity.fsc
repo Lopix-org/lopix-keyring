@@ -1,13 +1,30 @@
-// Debian's enrolled binaries. Never resolve these through PATH, the PAM
+// Enrolled binaries. Never resolve these through PATH, the PAM
 // environment, the caller's name or the contents of the user's home.
 import keyring.disk as d
 import std.mem
 
 const GREETD = "/usr/sbin/greetd"
+const SDDM = "/usr/lib/sddm/sddm-helper"
 const HELPER = "/usr/lib/lopix/lopix-keyring-login"
 const DAEMON = "/usr/lib/lopix/lopix-keyring"
 const SESSION = "/usr/lib/lopix/lopix-session"
 const FIELDS = 0x10bu32 // type, mode, uid, inode
+
+// SDDM also uses this executable for its greeter and passwordless
+// autologin. Only its ordinary password service can make an offer.
+enum Manager { Unknown, Greetd, Sddm }
+fn manager(service: *const u8) -> Manager {
+    if service!=null {
+        if str_equal(service,"greetd") { return Manager.Greetd }
+        if str_equal(service,"sddm") { return Manager.Sddm }
+    }
+    return Manager.Unknown
+}
+fn manager_binary(m: Manager) -> *const u8 {
+    if m==Manager.Greetd { return GREETD }
+    if m==Manager.Sddm { return SDDM }
+    return null
+}
 
 fn trusted(path: *const u8, directory: bool, info: *d.Info) -> bool {
     if d.statx(-100,path,0x100,FIELDS,info)!=0 || (info.mask & FIELDS)!=FIELDS ||
@@ -20,6 +37,8 @@ fn installed(path: *const u8) -> bool {
     if path==null || !trusted("/usr",true,&info) { return false }
     if str_equal(path,GREETD) {
         if !trusted("/usr/sbin",true,&info) { return false }
+    } else if str_equal(path,SDDM) {
+        if !trusted("/usr/lib",true,&info) || !trusted("/usr/lib/sddm",true,&info) { return false }
     } else if (!str_equal(path,HELPER) && !str_equal(path,DAEMON) && !str_equal(path,SESSION)) ||
               !trusted("/usr/lib",true,&info) || !trusted("/usr/lib/lopix",true,&info) { return false }
     return trusted(path,false,&info)

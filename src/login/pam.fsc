@@ -1,4 +1,4 @@
-// Optional Linux-PAM hooks for Debian 13 greetd. This module neither
+// Optional Linux-PAM hooks for greetd and SDDM. This module neither
 // authenticates accounts nor starts conversations. The normal password
 // stack runs first. The session hook must follow account checks and
 // pam_systemd. All entry points preserve the manager's login decision.
@@ -25,9 +25,10 @@ fn local_name(pam: *void, flags: i32, argc: i32) -> *const u8 {
     var remote: *const u8
     var name: *const u8
     if flags!=0 || argc!=0 || d.getuid()!=0 || d.geteuid()!=0 ||
-       t.pam_get_item(pam,SERVICE,&service)!=0 || service==null || !str_equal(service,"greetd") ||
+       t.pam_get_item(pam,SERVICE,&service)!=0 ||
+       !id.executable(t.getpid(),id.manager_binary(id.manager(service))) ||
        t.pam_get_item(pam,RHOST,&remote)!=0 || (remote!=null && remote[0]!=0) ||
-       !id.executable(t.getpid(),id.GREETD) || !id.installed(id.HELPER) ||
+       !id.installed(id.HELPER) ||
        !id.installed(id.DAEMON) || !id.installed(id.SESSION) ||
        t.pam_get_item(pam,USER,&name)!=0 || name==null || name[0]==0 ||
        strnlen(name,(t.MAX_NAME+1) as u64)>t.MAX_NAME as u64 { return null }
@@ -104,7 +105,14 @@ fn pam_sm_open_session(pam: *void, flags: i32, argc: i32, argv: **const u8) -> i
     let s = t.pending(pam)
     if s==null { return t.IGNORE }
     let name = local_name(pam,flags,argc)
-    if name==null || !t.current(s,id.uid_for(name),name) || !deliver(s) { t.discard(pam) }
+    if name==null { t.discard(pam); return t.IGNORE }
+    let uid = id.uid_for(name)
+    // A manually enrolled preview may still have its session line after
+    // Debian's new profile. Leave the existing offer alone on the second
+    // call for this transaction. Never start a new relay or extend expiry.
+    if s.length==0 && s.relay.fd>2 && s.owner==t.getpid() && uid!=0 &&
+       s.uid==uid && str_equal(&s.name[0],name) { return t.IGNORE }
+    if !t.current(s,uid,name) || !deliver(s) { t.discard(pam) }
     return t.IGNORE
 }
 

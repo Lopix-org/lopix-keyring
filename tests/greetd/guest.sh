@@ -36,23 +36,32 @@ vault="$home/.local/share/lopix/keyring"
 chmod 700 "$vault"
 install -m600 -o trial -g trial sample "$vault/vault.v1"
 pref="$home/.config/lopix/keyring.conf"
-runuser -u trial -- sh -c 'echo 1 >"$1"' test "$pref"
+# Stock profile and no preference file exercise the defaults.
 echo "$scenario" > "$dir/case"
 helper=/usr/lib/lopix/lopix-keyring-login
 module=/usr/lib/x86_64-linux-gnu/security/pam_lopix_keyring.so
 test -f "$module"
 test -x "$helper"
-install -m644 /usr/share/doc/lopix-keyring-login/examples/pam-greetd-lopix.example /etc/pam.d/greetd
+test -f /usr/share/pam-configs/lopix-greetd
+grep -q pam_lopix_keyring.so /etc/pam.d/common-auth
+grep -q pam_lopix_keyring.so /etc/pam.d/common-session
 vt=1
 case "$scenario" in
     normal|denied|changed|passwordless|expired|early|logout|slow|delayed) ;;
+    preview)
+        # Reproduce the previous manually enrolled greetd example.
+        printf '%s\n' '@include login' '-auth optional pam_lopix_keyring.so' \
+            '-session optional pam_lopix_keyring.so' >/etc/pam.d/greetd
+        echo normal > "$dir/case" ;;
     account) chage -E 1970-01-02 trial ;;
     missing) mv "$helper" "$helper.off" ;;
     unsafe) chmod 0644 "$vault/vault.v1" ;;
-    disabled) echo 0 > "$pref" ;;
+    disabled) runuser -u trial -- sh -c 'echo 0 > "$1"' test "$pref" ;;
+    manual) runuser -u trial -- sh -c 'echo 5 > "$1"' test "$pref" ;;
     unsupported) vt=2; systemctl mask --runtime --now getty@tty2.service autovt@tty2.service ;;
     removed)
         dpkg --purge lopix-keyring-login
+        if grep -q pam_lopix_keyring.so /etc/pam.d/common-*; then exit 5; fi
         test ! -e "$module"
         test ! -e "$helper"
         test -x /usr/lib/lopix/lopix-keyring ;;
@@ -81,7 +90,7 @@ else
     grep -qx 'Service=greetd' "$dir/user/desktop.log"
     grep -qx 'Active=yes' "$dir/user/desktop.log"
     case "$scenario" in
-        normal) grep -Fxq "('unlocked',)" "$dir/user/state" ;;
+        normal|preview) grep -Fxq "('unlocked',)" "$dir/user/state" ;;
         early) sleep .5 ;;
         logout)
             sleep .5

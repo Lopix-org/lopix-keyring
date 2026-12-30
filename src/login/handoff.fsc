@@ -1,5 +1,5 @@
 // Shared login wrapper validation and single-use candidate acceptance.
-// The private harness below uses inherited pairs. The greetd relay checks
+// The private harness below uses inherited pairs. The login relay checks
 // the installed binaries and logind identity at the production boundary.
 import keyring.channel as ch
 import keyring.disk as d

@@ -1,6 +1,8 @@
 // Real Linux-PAM transactions, synthetic accounts, private bus, generated
 // vault. Never select a system PAM service or alter an existing snapshot.
 import login.handoff as h
+import login.identity as id
+import login.reader as reader
 import login.session as seat
 import login.transaction as t
 import keyring.channel as ch
@@ -300,6 +302,60 @@ fn session_identity() -> bool {
         !seat.address(&s,"42/next") && !seat.address(&s,"42 ") &&
         !seat.address(&s,"12345678901234567890123456789012")
 }
+fn managers() -> bool {
+    if !str_equal(id.manager_binary(id.manager("sddm")),"/usr/lib/sddm/sddm-helper") ||
+       !str_equal(id.manager_binary(id.manager("greetd")),"/usr/sbin/greetd") ||
+       id.manager_binary(id.manager(null))!=null { return false }
+    for name in ["sddm-greeter" as *const u8,"sddm-autologin","sddm-helper","SDDM","greetd-test","plasmalogin","login",""] {
+        if id.manager(name)!=id.Manager.Unknown { return false }
+    }
+    return !seat.allowed_vt(id.Manager.Unknown,1) && seat.allowed_vt(id.Manager.Greetd,1) &&
+        !seat.allowed_vt(id.Manager.Greetd,2) && !seat.allowed_vt(id.Manager.Sddm,0) &&
+        seat.allowed_vt(id.Manager.Sddm,1) && seat.allowed_vt(id.Manager.Sddm,2) &&
+        seat.allowed_vt(id.Manager.Sddm,63) && !seat.allowed_vt(id.Manager.Sddm,64)
+}
+fn activation() -> bool {
+    var active = false
+    return !seat.preparing(id.Manager.Unknown,1,&active) &&
+        !seat.preparing(id.Manager.Greetd,0,&active) &&
+        !seat.preparing(id.Manager.Sddm,-1,&active) &&
+        seat.preparing(id.Manager.Sddm,0,&active) && !active &&
+        seat.preparing(id.Manager.Sddm,1,&active) && active &&
+        !seat.preparing(id.Manager.Sddm,0,&active) &&
+        !seat.preparing(id.Manager.Sddm,-1,&active)
+}
+extern "libc.so.6" fn symlinkat(target: *const u8, dir: i32, name: *const u8) -> i32
+extern "libc.so.6" fn fchmod(fd: i32, mode: u32) -> i32
+fn preference(home: i32, app: i32, contents: *const u8, allow: bool) -> bool {
+    let fd = d.openat(app,"keyring.conf",0x800c1,0x180)
+    if fd<0 { return false }
+    defer os_close(fd as i64)
+    defer d.unlinkat(app,"keyring.conf",0)
+    let n = str_len(contents)
+    return os_write(fd as i64,contents,n)==n && reader.selected(home)==allow &&
+        fchmod(fd,0x1b6)==0 && !reader.selected(home)
+}
+fn preferences() -> bool {
+    let home = d.openat(-100,"/tmp/home",d.DIR,0)
+    if home<0 { return false }
+    defer os_close(home as i64)
+    if !reader.selected(home) || d.mkdirat(home,".config",0x1c0)!=0 { return false }
+    let config = d.openat(home,".config",d.DIR,0)
+    if config<0 { return false }
+    defer os_close(config as i64)
+    if !reader.selected(home) || fchmod(config,0x1ff)!=0 || reader.selected(home) ||
+       fchmod(config,0x1c0)!=0 || d.mkdirat(config,"lopix",0x1c0)!=0 { return false }
+    let app = d.openat(config,"lopix",d.DIR,0)
+    if app<0 { return false }
+    defer os_close(app as i64)
+    if !reader.selected(home) || fchmod(app,0x1ff)!=0 || reader.selected(home) ||
+       fchmod(app,0x1c0)!=0 || !preference(home,app,"1\n",true) ||
+       !preference(home,app,"3\n",true) { return false }
+    for value in ["0\n" as *const u8,"2\n","4\n","5\n","6\n","7\n","8\n","1","1\r","1\n0\n",""] {
+        if !preference(home,app,value,false) { return false }
+    }
+    return symlinkat("absent",app,"keyring.conf")==0 && !reader.selected(home)
+}
 fn main() -> i64 {
     var home: [256]u8
     if !env_has("LOPIX_KEYRING_TEST") || !env_has("DBUS_SESSION_BUS_ADDRESS") || env_has("DISPLAY") ||
@@ -308,6 +364,13 @@ fn main() -> i64 {
     let _ = env_unset("LD_PRELOAD")
     if !initialize() { return 3 }
     test_expect(session_identity(),"bound the logind ID before forming the runtime socket path")
+    test_expect(managers(),"pin SDDM and greetd to their password services, installed workers and eligible VTs")
+    test_expect(activation(),"allow SDDM preparation before initial VT activation and revoke on loss")
+    test_expect(seat.eligible_desktop("LOPIX","wayland",true) &&
+        !seat.eligible_desktop("LOPIX","x11",true) && seat.eligible_desktop("LOPIX","x11",false) &&
+        !seat.eligible_desktop("LOPIX","tty",false) && !seat.eligible_desktop("OTHER","wayland",true) &&
+        !seat.eligible_desktop("OTHER","x11",false),"allow the native Lopix X11 transition after SDDM opens the session")
+    test_expect(preferences(),"only absent or enabled preferences under trusted parents permit automatic unlock")
     test_expect(peer_identity(),"distinguish a user-created pair from the privileged relay")
     test_expect(cancellation(),"cancel on pending lock, closed channel or expired delivery")
     test_expect(!seat.directory("/tmp/home"),"reject user-owned rendezvous directories")

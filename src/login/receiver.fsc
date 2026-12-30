@@ -17,7 +17,7 @@ fn claim(v: *st.Vault) -> bool {
     var s: seat.Session
     var parent: h.Peer
     if d.geteuid()!=uid || !seat.peer(0,uid,&parent) || parent.pid!=h.getppid() ||
-       !id.executable(parent.pid,id.SESSION) || !seat.identify(&s,uid) ||
+       !id.executable(parent.pid,id.SESSION) || !seat.identify(&s,uid) || !seat.active(&s) ||
        !seat.member(&s,parent.pid) { return false }
     let fd = seat.socket(1,seat.FLAGS,0)
     if fd<0 { return false }

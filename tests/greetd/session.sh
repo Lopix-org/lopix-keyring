@@ -4,7 +4,7 @@ set -eu
 test "$(id -un)" = trial
 dir=/run/lopix-trial
 exec >"$dir/user/desktop.log" 2>&1
-loginctl show-session "$XDG_SESSION_ID" -p Service -p Leader -p Active -p Seat -p VTNr -p Class -p Type
+loginctl show-session "$XDG_SESSION_ID" -p Service -p Leader -p Active -p Seat -p VTNr -p Class -p Type -p Desktop
 scenario=$(cat "$dir/case")
 socket=/run/lopix-keyring/session-$XDG_SESSION_ID
 case "$scenario" in
@@ -57,7 +57,11 @@ PY
         test ! -e "$socket" ;;
 esac
 export XDG_CONFIG_HOME="$HOME/.config" DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-/usr/bin/lopix-session-launcher --server-mode headless --server-arg --software --no-notifications &
+mode=headless
+case "$(loginctl show-session "$XDG_SESSION_ID" -p Service --value)" in
+    sddm|sddm-autologin) mode=native ;;
+esac
+/usr/bin/lopix-session-launcher --server-mode "$mode" --server-arg --software --no-notifications &
 desktop=$!
 call() {
     gdbus call --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets --method "$@"
@@ -74,6 +78,7 @@ for i in $(seq 1 65); do
     sleep .08
 done
 echo "$state" > "$dir/user/state"
+loginctl show-session "$XDG_SESSION_ID" -p Desktop -p Type -p Service -p VTNr
 if test "$scenario" = normal; then
     test "$state" = "('unlocked',)"
     pid=$(owner)

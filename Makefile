@@ -54,8 +54,9 @@ $(OUT)/transfer: $(LIBS)/ready | $(OUT)
 	$(COMPILE) $(LIBS)/tests/service/transfer.fsc -o $@
 $(OUT)/pam_probe.so: tests/pam_probe.fsc Makefile | $(OUT)
 	$(FICSHC) -I $(FICSH_ROOT) $(FLAGS) --shared $< -o $@
-# Opt-in Debian 13 package inputs. Never install the private test binaries
-# in the parent directory. Keep the default provider independent of PAM.
+# SDDM and greetd share these production binaries. Retain the original
+# staging location for packaging compatibility. Never install the private
+# test binaries in the parent directory. The provider is independent of PAM.
 .PHONY: login-package
 $(OUT)/greetd:
 	mkdir -p $@

@@ -32,22 +32,24 @@ fn isolate(fd: i32, parent: i32, a: *const id.Account) -> bool {
         r==a.uid && e==a.uid && s==a.uid && p.protect_process() &&
         p.prctl(1,9,0,0,0)==0 && h.getppid()==parent
 }
-// Walk each component independently with O_NOFOLLOW. Require the existing
-// Desktop selection and the normal local XDG paths. No files are created.
+// Walk each component independently with O_NOFOLLOW. Only ENOENT under
+// verified parents inherits Desktop's default. Existing settings require
+// USE (1) and no automatic-unlock opt-out (4). KEEP (2) is independent.
 fn selected(home: i32) -> bool {
     let config = d.openat(home,".config",d.DIR,0)
-    if config<0 { return false }
+    if config<0 { return d.__errno_location()[0]==2 }
     defer os_close(config as i64)
+    if !d.owned_parent(config) { return false }
     let app = d.openat(config,"lopix",d.DIR,0)
-    if app<0 { return false }
+    if app<0 { return d.__errno_location()[0]==2 }
     defer os_close(app as i64)
+    if !d.owned_parent(app) { return false }
     let fd = d.openat(app,"keyring.conf",d.FILE,0)
-    if fd<0 { return false }
+    if fd<0 { return d.__errno_location()[0]==2 }
     defer os_close(fd as i64)
     var b: [3]u8
     var info: d.Info
-    return d.owned_parent(config) && d.owned_parent(app) &&
-        d.statx(fd,"",0x1000,0x20f,&info)==0 && (info.mask & 0x20f)==0x20f &&
+    return d.statx(fd,"",0x1000,0x20f,&info)==0 && (info.mask & 0x20f)==0x20f &&
         info.uid==d.geteuid() && info.links==1 && info.size==2 && (info.mode & 0xffdb)==0x8180 &&
         os_read(fd as i64,&b[0],3)==2 && (b[0]=='1' || b[0]=='3') && b[1]=='\n'
 }
