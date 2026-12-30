@@ -1,0 +1,2 @@
+import keyring.provider
+fn main() -> i64 { return run("/usr/lib/lopix/lopix-keyring-prompt") }

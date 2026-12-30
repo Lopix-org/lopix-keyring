@@ -1,0 +1,224 @@
+import keyring.index as idx
+import keyring.store as st
+import keyring.format as f
+import keyring.protection as p
+import keyring.vault as v
+import keyring.sessions as ss
+import keyring.wire as w
+import keyring.events as ev
+import lopix.service.bus as sd
+import std.mem
+
+fn list(r: *void, b: []const u8, group: i64, filter: *const idx.Attrs) -> bool {
+    let g = idx.group(b,group)
+    var start = f.GROUP+f.word(g,136)
+    var path: idx.Path
+    var meta: idx.Metadata
+    for i in 0..f.word(g,140) {
+        let end = start+f.word(g,start)
+        let rec = g[start..end]
+        start = end
+        if filter!=null {
+            if !idx.decode(rec,&meta) { return false }
+            if !idx.matches(&meta.attrs,filter) { continue }
+        }
+        if !w.path(r,idx.path(g,rec,&path)) { return false }
+    }
+    return true
+}
+fn search(s: *st.Vault, m: *void, r: *void, group: i64) -> *const u8 {
+    var filter: idx.Attrs
+    if !idx.read_attrs(m,&filter) { return w.INVALID }
+    let b = st.data(s)
+    for state in [false,true] {
+        if !w.start(r,'a',"o") { return idx.FAILED }
+        if group>=0 {
+            if !list(r,b,group,&filter) || !w.end(r) { return idx.FAILED }
+            return null
+        }
+        for i in 0..idx.count(b) {
+            if (s.keys[i].len==0)==state && !list(r,b,i,&filter) { return idx.FAILED }
+        }
+        if !w.end(r) { return idx.FAILED }
+    }
+    return null
+}
+fn attr_map(r: *void, a: *const idx.Attrs) -> bool {
+    if !w.start(r,'a',"{ss}") { return false }
+    for i in 0..a.count {
+        let pair = &a.pairs[i]
+        if !w.start(r,'e',"ss") || !idx.text(r,pair.name) || !idx.text(r,pair.value) || !w.end(r) { return false }
+    }
+    return w.end(r)
+}
+fn property(s: *st.Vault, ref: idx.Find, r: *void, name: *const u8, all: bool) -> bool {
+    let root = ref.group<0
+    let is_item = ref.index>=0
+    let b = st.data(s)
+    var sig: *const u8 = "s"
+    if root {
+        if !str_equal(name,"Collections") { return false }
+        sig = "ao"
+    } else if !is_item && str_equal(name,"Items") { sig = "ao" }
+    else if is_item && str_equal(name,"Attributes") { sig = "a{ss}" }
+    else if str_equal(name,"Locked") { sig = "b" }
+    else if str_equal(name,"Created") || str_equal(name,"Modified") { sig = "t" }
+    else if !str_equal(name,"Label") { return false }
+    if all && (!w.start(r,'e',"sv") || !w.put(r,'s',name)) { return false }
+    if !w.start(r,'v',sig) { return false }
+    if root {
+        if !w.start(r,'a',"o") { return false }
+        var path: idx.Path
+        for i in 0..idx.count(b) {
+            if !w.path(r,idx.collection(idx.group(b,i),&path)) { return false }
+        }
+        if !w.end(r) { return false }
+    } else if str_equal(name,"Items") {
+        if !w.start(r,'a',"o") || !list(r,b,ref.group,null) || !w.end(r) { return false }
+    } else if str_equal(name,"Locked") {
+        let locked = (s.keys[ref.group].len==0) as i32
+        if !w.put(r,'b',&locked) { return false }
+    } else {
+        let g = idx.group(b,ref.group)
+        var meta: idx.Metadata
+        if is_item {
+            if !idx.decode(idx.record(g,ref.index),&meta) { return false }
+        } else { meta.label = idx.label(g) }
+        if str_equal(name,"Attributes") { if !attr_map(r,&meta.attrs) { return false } }
+        else if str_equal(name,"Label") { if !idx.text(r,meta.label) { return false } }
+        else if str_equal(name,"Created") { if !w.put(r,'t',&meta.created) { return false } }
+        else if !w.put(r,'t',&meta.modified) { return false }
+    }
+    return w.end(r) && (!all || w.end(r))
+}
+fn properties(s: *st.Vault, ref: idx.Find, m: *void, r: *void) -> *const u8 {
+    var iface: *const u8 = w.API
+    if ref.index>=0 { iface = w.ENTRY } else if ref.group>=0 { iface = w.GROUP }
+    if w.method(m,w.PROPS,"Get","ss") {
+        var name: *const u8
+        if !w.get(m,'s',iface) || !w.read(m,'s',&name) || !property(s,ref,r,name,false) {
+            return "org.freedesktop.DBus.Error.UnknownProperty"
+        }
+        return null
+    }
+    if !w.method(m,w.PROPS,"GetAll","s") { return w.UNSUPPORTED }
+    if !w.get(m,'s',iface) || !w.start(r,'a',"{sv}") { return w.INVALID }
+    if ref.group<0 {
+        if !property(s,ref,r,"Collections",true) { return idx.FAILED }
+    } else {
+        var extra: *const u8 = "Items"
+        if ref.index>=0 { extra = "Attributes" }
+        for name in [extra,"Label","Locked","Created","Modified"] {
+            if !property(s,ref,r,name,true) { return idx.FAILED }
+        }
+    }
+    if !w.end(r) { return idx.FAILED }
+    return null
+}
+fn read(s: *st.Vault, pool: *ss.Pool, ref: idx.Find, m: *void, r: *void) -> *const u8 {
+    var paths: [idx.MAX_LOOKUPS]*const u8
+    var count = 0
+    let bulk = ref.group<0
+    if bulk {
+        if !w.enter(m,'a',"o") { return w.INVALID }
+        loop {
+            var path: *const u8
+            let rc = sd.sd_bus_message_read_basic(m,'o',&path)
+            if rc<0 { return w.INVALID }
+            if rc==0 { break }
+            if count==idx.MAX_LOOKUPS { return idx.LIMIT }
+            paths[count] = path
+            count += 1
+        }
+        if !w.leave(m) { return w.INVALID }
+    }
+    var session: *const u8
+    if !w.read(m,'o',&session) { return w.INVALID }
+    let slot = ss.find(pool,m,session)
+    if slot==null { return w.NO_SESSION }
+    var budget = 4*1024*1024
+    if !bulk { return st.pack(s,ref,slot,r,&budget) }
+    if !w.start(r,'a',"{o(oayays)}") { return idx.FAILED }
+    for i in 0..count {
+        var duplicate: bool
+        for j in 0..i { if str_equal(paths[i],paths[j]) { duplicate = true; break } }
+        if duplicate { continue }
+        let item = idx.locate(st.data(s),paths[i])
+        if item.index<0 || s.keys[item.group].len==0 { continue }
+        if !w.start(r,'e',"o(oayays)") || !w.path(r,paths[i]) { return idx.FAILED }
+        let error = st.pack(s,item,slot,r,&budget)
+        if error!=null { return error }
+        if !w.end(r) { return idx.FAILED }
+    }
+    if !w.end(r) { return idx.FAILED }
+    return null
+}
+fn update(s: *st.Vault, pool: *ss.Pool, bus: *void, ref: idx.Find, m: *void, r: *void) -> *const u8 {
+    let error = st.check(s,ref.group)
+    if error!=null { return error }
+    let g = idx.group(st.data(s),ref.group)
+    var collection: idx.Path
+    let group = idx.collection(g,&collection)
+    var target: idx.Path
+    var index = ref.index
+    var meta: idx.Metadata
+    if index>=0 && !idx.decode(idx.record(g,index),&meta) { return idx.DAMAGED }
+    if index>=0 && w.method(m,w.ENTRY,"Delete","") {
+        idx.path(g,idx.record(g,index),&target)
+        if !w.path(r,"/") { return idx.FAILED }
+        let failure = st.erase(s,ref)
+        if failure==null { ev.item_change(bus,group,&target.bytes[0],"ItemDeleted") }
+        return failure
+    }
+    if index<0 && !idx.properties(m,&meta,false) { return w.INVALID }
+    var input: st.Input
+    defer p.release(&input.memory)
+    if index>=0 && w.method(m,w.PROPS,"Set","ssv") {
+        var property: *const u8
+        if !w.get(m,'s',w.ENTRY) || !w.read(m,'s',&property) { return w.INVALID }
+        if str_equal(property,"Label") {
+            var label: *const u8
+            if !w.enter(m,'v',"s") || !w.read(m,'s',&label) { return w.INVALID }
+            meta.label = idx.string(label)
+        } else if str_equal(property,"Attributes") {
+            if !w.enter(m,'v',"a{ss}") || !idx.read_attrs(m,&meta.attrs) { return w.INVALID }
+        } else { return "org.freedesktop.DBus.Error.PropertyReadOnly" }
+        if !w.leave(m) { return w.INVALID }
+        input.memory = v.read(st.data(s),ref.group,index,s.keys[ref.group])
+        if input.memory.len==0 { return idx.DAMAGED }
+        let end = 4+f.word(input.memory,0)
+        input.kind = input.memory[4..end]
+        input.value = input.memory[end..]
+    } else {
+        let invalid = st.unpack(pool,m,&input)
+        if invalid!=null { return invalid }
+    }
+    if index<0 {
+        var replace: i32
+        if sd.sd_bus_message_read_basic(m,'b',&replace)<=0 { return w.INVALID }
+        if replace!=0 {
+            var start = f.GROUP+f.word(g,136)
+            var prior: idx.Metadata
+            for j in 0..f.word(g,140) {
+                let end = start+f.word(g,start)
+                if !idx.decode(g[start..end],&prior) { return idx.DAMAGED }
+                if prior.attrs.count==meta.attrs.count && idx.matches(&prior.attrs,&meta.attrs) {
+                    index = j
+                    meta.created = prior.created
+                    break
+                }
+                start = end
+            }
+        }
+    }
+    let failure = st.put(s,ref.group,index,&meta,&input,&target)
+    if failure!=null { return failure }
+    if index<0 { ev.item_change(bus,group,&target.bytes[0],"ItemCreated") }
+    else {
+        ev.item_change(bus,group,&target.bytes[0],"ItemChanged")
+        let names = ["Label" as *const u8,"Attributes","Modified"]
+        ev.invalidate(bus,&target.bytes[0],w.ENTRY,names[..])
+    }
+    if ref.index<0 && (!w.path(r,&target.bytes[0]) || !w.path(r,"/")) { return idx.UNCERTAIN }
+    return null
+}

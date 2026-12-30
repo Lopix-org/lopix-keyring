@@ -1,0 +1,161 @@
+import keyring.channel as ch
+import keyring.disk as d
+import std.process
+import std.env
+import std.fs
+import std.mem
+import std.os
+import std.io
+import std.testing
+import keyring.wire as w
+import keyring.index as idx
+import lopix.service.bus as sd
+import lopix.service.secrets as sec
+
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *sd.BusError, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_error_free(e: *sd.BusError)
+fn introspect() -> bool {
+    var bus: *void
+    if sd.sd_bus_open_user(&bus)<0 { return false }
+    defer sd.sd_bus_close_unref(bus)
+    var m: *void
+    if sd.sd_bus_message_new_method_call(bus,&m,w.SERVICE,w.ROOT,"org.freedesktop.DBus.Introspectable","Introspect")<0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    var reply: *void
+    defer sd.sd_bus_message_unref(reply)
+    var xml: *const u8
+    return sd_bus_call(bus,m,3000000,null,&reply)>=0 && w.read(reply,'s',&xml) &&
+        str_len(xml)>1200 && mem_cmp_bytes(xml,"<node>",6)==0
+}
+fn change() -> bool {
+    var client: sec.Client
+    defer sec.release(&client)
+    if !sec.change_password(&client,sec.Policy.Interactive) { return false }
+    let end = os_clock_ns()+5000000000
+    while client.result==sec.Result.Pending && os_clock_ns()<end {
+        if sec.dispatch(&client)==0 { os_sleep_ms(2) }
+    }
+    return client.result==sec.Result.Ok
+}
+
+fn reserved() -> bool {
+    var bus: *void
+    if sd.sd_bus_open_user(&bus)<0 { return false }
+    defer sd.sd_bus_close_unref(bus)
+    var m: *void
+    if sd.sd_bus_message_new_method_call(bus,&m,w.SERVICE,w.ROOT,w.API,"CreateCollection")<0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    var error: sd.BusError
+    defer sd_bus_error_free(&error)
+    var reply: *void
+    defer sd.sd_bus_message_unref(reply)
+    return w.start(m,'a',"{sv}") && w.pair(m,"org.freedesktop.Secret.Collection.Label","s") &&
+        w.put(m,'s',"Unrelated") && w.done(m) && w.end(m) && w.put(m,'s',"unrelated") &&
+        sd_bus_call(bus,m,3000000,&error,&reply)<0 && error.name!=null &&
+        str_equal(error.name,"org.lopix.Keyring1.Error.InteractionRequired")
+}
+
+fn confirm(c: *ch.Child, value: u8) -> bool {
+    var byte: u8
+    return ch.ready(c.fd,3000) && ch.recv(c.fd,&byte,1,0x60)==1 && byte==value
+}
+fn control(c: *ch.Child, op: u8) -> bool { return ch.tell(c.fd,op) && confirm(c,op) }
+fn start(c: *ch.Child) -> bool {
+    return ch.start(c,"/suite/isolated",false) && confirm(c,'R') && control(c,'A')
+}
+fn stop(c: *ch.Child) -> bool {
+    if c.process==null { return false }
+    os_close(c.fd as i64) // lost control channel
+    var status: ProcStatus
+    let rc = proc_wait(c.process,&status)
+    c.process = null
+    return rc==0 && status.exited && status.exit_code==0
+}
+fn touch(name: *const u8) -> bool {
+    let fd = d.openat(-100,name,0xa08c1,0x180)
+    if fd<0 { return false }
+    os_close(fd as i64)
+    return true
+}
+fn driver(verb: *const u8) -> bool {
+    let argv = ["/suite/native" as *const u8,verb]
+    let opts = ProcOpts { stdin_mode:PROC_STDIO_NULL }
+    let child = proc_spawn(argv[..],&opts)
+    if child==null { return false }
+    var status: ProcStatus
+    return proc_wait(child,&status)==0 && status.exited && status.exit_code==0
+}
+fn run(c: *ch.Child, verb: *const u8) -> bool {
+    if str_equal(verb,"setup") { test_expect(reserved(),"reserve first slot for login setup") }
+    if str_equal(verb,"restart") { return stop(c) && start(c) }
+    if str_equal(verb,"screen") { return control(c,'L') }
+    if str_equal(verb,"active") { return control(c,'A') }
+    if str_equal(verb,"suppress") { return control(c,'S') }
+    if str_equal(verb,"cancel") {
+        if !touch("/tmp/hold") { return false }
+        defer d.unlinkat(-100,"/tmp/hold",0)
+        return driver(verb)
+    }
+    if str_equal(verb,"change") { return change() && touch("/tmp/new") }
+    return driver(verb)
+}
+fn tool(argv: []const *const u8, input: []const u8, output: []const u8, code: i64) -> bool {
+    let opts = ProcOpts { stdin_mode:PROC_STDIO_PIPE,stdout_mode:PROC_STDIO_PIPE }
+    let child = proc_spawn(argv,&opts)
+    if child==null { return false }
+    let sent = input.len==0 || proc_write_stdin(child,input.ptr,input.len)==input.len
+    proc_close_stdin(child)
+    var buf: [128]u8
+    var used = 0
+    while used<128 {
+        let n = proc_read_stdout(child,&buf[used],128-used)
+        if n<=0 { break }
+        used += n
+    }
+    var status: ProcStatus
+    return proc_wait(child,&status)==0 && status.exited && status.exit_code==code &&
+           sent && output.len==used && mem_cmp_bytes(&buf[0],output.ptr,used)==0
+}
+fn stock(c: *ch.Child) {
+    let program: *const u8 = "/usr/bin/secret-tool"
+    let store = [program,"store","--label=Fixture","purpose","interop","test","one"]
+    let read = [program,"lookup","purpose","interop","test","one"]
+    let second = [program,"store","--label=Second","purpose","interop","test","two"]
+    let other = [program,"lookup","purpose","interop","test","two"]
+    let remove = [program,"clear","purpose","interop","test","one"]
+    let empty = ""[..]
+    let first = "sample-a"[..]
+    let next = "sample-b"[..]
+    test_expect(reserved(),"reserve first slot for login setup")
+    test_expect(tool(store[..],first,empty,0),"secret-tool initial store")
+    test_expect(tool(read[..],empty,first,0),"stock read")
+    test_expect(tool(second[..],first,empty,0),"distinct item")
+    test_expect(tool(store[..],next,empty,0),"replace")
+    test_expect(tool(read[..],empty,next,0),"read replacement")
+    test_expect(tool(other[..],empty,first,0),"other item stays unchanged")
+    test_expect(stop(c) && start(c),"provider restart")
+    test_expect(tool(read[..],empty,next,0),"unlock after restart")
+    test_expect(control(c,'L') && control(c,'A'),"lifecycle lock")
+    test_expect(touch("/tmp/dismiss") && tool(read[..],empty,empty,1),"dismissed unlock")
+    d.unlinkat(-100,"/tmp/dismiss",0)
+    test_expect(tool(read[..],empty,next,0),"retry unlock")
+    test_expect(tool(remove[..],empty,empty,0),"delete")
+    test_expect(tool(read[..],empty,empty,1),"item removed")
+    test_expect(tool(other[..],empty,first,0),"sibling remains readable")
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if !env_has("LOPIX_KEYRING_TEST") || !env_has("DBUS_SESSION_BUS_ADDRESS") ||
+        !fs_exists("/suite/isolated") || env_has("DISPLAY") { return 2 }
+    var c: ch.Child
+    defer ch.stop(&c)
+    if !start(&c) { io_eprintln("provider startup failed"); return 3 }
+    test_expect(introspect(),"root introspection")
+    if argc>=3 && str_equal(argv[1],"native") {
+        for i in 2..argc {
+            if !run(&c,argv[i]) { io_eprint("failed driver command "); io_eprintln(argv[i]); return 4 }
+        }
+    } else if argc==2 && str_equal(argv[1],"stock") { stock(&c) }
+    else { return 5 }
+    test_expect(stop(&c),"daemon exits on control channel closure")
+    return test_finish()
+}

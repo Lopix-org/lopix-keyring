@@ -1,0 +1,212 @@
+// The bus thread exclusively owns the live snapshot, resident keys and
+// writer. Workers operate on separate candidate bytes and cannot commit.
+import keyring.index as idx
+import keyring.format as f
+import keyring.disk as d
+import keyring.protection as p
+import keyring.vault as v
+import keyring.wire as w
+import keyring.sessions as ss
+import lopix.service.secret_transfer as tr
+import lopix.service.secret_crypto as ssl
+import lopix.service.bus as sd
+import std.env
+import std.os
+import std.mem
+
+struct Vault {
+    writer: d.Writer, snapshot: []u8, draft: []u8, keys: [f.MAX_GROUPS][]u8,
+    used: i64, damaged: bool, busy: bool, interrupted: bool
+}
+fn data(s: *const Vault) -> []const u8 { return s.snapshot[..s.used] }
+fn lock(s: *Vault) {
+    for i in 0..f.MAX_GROUPS { p.release(&s.keys[i]) }
+}
+fn close(s: *Vault) {
+    lock(s)
+    d.close(&s.writer)
+    if s.snapshot.len!=0 { let _ = os_munmap(s.snapshot.ptr,s.snapshot.len) }
+    if s.draft.len!=0 { let _ = os_munmap(s.draft.ptr,s.draft.len) }
+    *s = Vault {}
+}
+fn child(parent: i32, name: *const u8) -> i32 {
+    if d.mkdirat(parent,name,0x1c0)!=0 {
+        if d.__errno_location()[0]!=17 { return -1 }
+    } else if d.fsync(parent)!=0 { return -1 }
+    return d.openat(parent,name,d.DIR,0)
+}
+// Walk every component relative to the preceding descriptor. Do not create
+// an arbitrary path from a user-controlled variable or follow symlinks.
+fn existing(path: []u8) -> i32 {
+    if path.len<2 || path[0]!='/' { return -1 }
+    var fd = d.openat(-100,"/",d.DIR,0)
+    var start = 1
+    while fd>=0 && start<path.len {
+        var end = start
+        while end<path.len && path[end]!='/' { end += 1 }
+        if end==start || f.same(path[start..end],"."[..]) || f.same(path[start..end],".."[..]) {
+            os_close(fd as i64)
+            return -1
+        }
+        if end<path.len { path[end] = 0 }
+        let next = d.openat(fd,&path[start],d.DIR,0)
+        os_close(fd as i64)
+        fd = next
+        start = end+1
+    }
+    return fd
+}
+fn parent_dir() -> i32 {
+    var path: [4096]u8
+    var n = env_get("XDG_DATA_HOME",path[..])
+    if n>0 {
+        if n>=4096 { return -1 }
+        let dir = existing(path[..n])
+        if dir<0 { return -1 }
+        defer os_close(dir as i64)
+        return child(dir,"lopix")
+    }
+    n = env_get("HOME",path[..])
+    if n<1 || n>=4096 { return -1 }
+    let home = existing(path[..n])
+    if home<0 { return -1 }
+    defer os_close(home as i64)
+    let local = child(home,".local")
+    if local<0 { return -1 }
+    defer os_close(local as i64)
+    let share = child(local,"share")
+    if share<0 { return -1 }
+    defer os_close(share as i64)
+    return child(share,"lopix")
+}
+fn open(s: *Vault) -> bool {
+    if d.getuid()==0 || d.getuid()!=d.geteuid() { return false }
+    let parent = parent_dir()
+    if parent<0 { return false }
+    defer os_close(parent as i64)
+    if !d.acquire(&s.writer,parent,true) { return false }
+    let first = os_mmap(f.MAX_FILE)
+    if first==null { return false }
+    s.snapshot = first[0..f.MAX_FILE]
+    let second = os_mmap(f.MAX_FILE)
+    if second==null { return false }
+    s.draft = second[0..f.MAX_FILE]
+    let n = d.load(&s.writer,s.snapshot)
+    if n<0 { s.damaged = true } else { s.used = n }
+    return true
+}
+fn commit(s: *Vault, n: i64, i: i64, key: []const u8) -> *const u8 {
+    if n<=0 || n>f.MAX_FILE || s.damaged { return idx.FAILED }
+    let result = d.commit(&s.writer,data(s),s.draft[..n],i,key)
+    if result==d.Result.Uncertain {
+        lock(s)
+        s.damaged = true
+        s.interrupted = true
+        return idx.UNCERTAIN
+    }
+    if result!=d.Result.Saved { return idx.FAILED }
+    let old = s.snapshot
+    s.snapshot = s.draft
+    s.draft = old
+    s.used = n
+    return null
+}
+fn status(s: *const Vault) -> *const u8 {
+    if s.damaged { return "damaged" }
+    if s.used==0 { return "absent" }
+    if s.keys[0].len==0 { return "locked" }
+    return "unlocked"
+}
+fn check(s: *Vault, group: i64) -> *const u8 {
+    if s.damaged { return idx.DAMAGED }
+    if s.keys[group].len==0 { return idx.LOCKED }
+    if s.busy { return idx.LIMIT }
+    return null
+}
+// Holds decrypted wire values only until the caller has encrypted the item.
+struct Input { memory: []u8, kind: []const u8, value: []const u8 }
+fn unpack(pool: *ss.Pool, m: *void, out: *Input) -> *const u8 {
+    var path: *const u8
+    var kind: *const u8
+    var iv: []const u8
+    var body: []const u8
+    if !w.enter(m,'r',w.BODY) || !w.read(m,'o',&path) { return w.INVALID }
+    let slot = ss.find(pool,m,path)
+    if slot==null { return w.NO_SESSION }
+    if !w.array(m,tr.BLOCK,&iv) || !w.array(m,p.VALUE+tr.BLOCK,&body) ||
+       !w.read(m,'s',&kind) || !w.leave(m) { return w.INVALID }
+    out.kind = idx.string(kind)
+    if out.kind.len<1 || out.kind.len>p.CONTENT { return w.INVALID }
+    if slot.plain {
+        if iv.len!=0 || body.len>p.VALUE { return w.INVALID }
+        out.value = body
+    } else {
+        out.memory = p.reserve(body.len+tr.BLOCK)
+        if out.memory.len==0 { return idx.FAILED }
+        let n = tr.open(&slot.key,iv,body,out.memory)
+        if n<0 { return w.INVALID }
+        out.value = out.memory[..n]
+    }
+    return null
+}
+fn pack(s: *Vault, ref: idx.Find, slot: *ss.Slot, r: *void, budget: *i64) -> *const u8 {
+    if s.keys[ref.group].len==0 { return idx.LOCKED }
+    var plain = v.read(data(s),ref.group,ref.index,s.keys[ref.group])
+    defer p.release(&plain)
+    if plain.len==0 { p.release(&s.keys[ref.group]); return idx.DAMAGED }
+    *budget -= plain.len
+    if *budget<0 { return idx.LIMIT }
+    let n = f.word(plain,0)
+    let value = plain[4+n..]
+    if !w.start(r,'r',w.BODY) || !w.path(r,&slot.path[0]) { return idx.FAILED }
+    if slot.plain {
+        if !w.bytes(r,""[..]) || !w.bytes(r,value) { return idx.FAILED }
+    } else {
+        var wire = p.reserve(value.len+tr.BLOCK)
+        defer p.release(&wire)
+        var iv: [16]u8
+        let length = tr.seal(&slot.key,iv[..],value,wire)
+        if length<0 || !w.bytes(r,iv[..]) || !w.bytes(r,wire[..length]) { return idx.FAILED }
+    }
+    var mime = p.reserve(n+1)
+    defer p.release(&mime)
+    if mime.len==0 { return idx.FAILED }
+    mem_copy_bytes(mime.ptr,&plain[4],n)
+    mime[n] = 0
+    if !w.put(r,'s',mime.ptr) || !w.end(r) { return idx.FAILED }
+    return null
+}
+fn put(s: *Vault, group: i64, index: i64, meta: *idx.Metadata, input: *const Input, target: *idx.Path) -> *const u8 {
+    let error = check(s,group)
+    if error!=null { return error }
+    var buf: [f.MAX_META]u8
+    meta.modified = idx.now()
+    if index<0 { meta.created = meta.modified }
+    let len = idx.encode(buf[..],meta)
+    if len<0 { return idx.LIMIT }
+    mem_copy_bytes(s.draft.ptr,s.snapshot.ptr,s.used)
+    let n = v.write(s.draft,s.used,group,index,s.keys[group],buf[..len],input.kind,input.value)
+    if n<0 { return idx.FAILED }
+    let g = idx.group(s.draft[..n],group)
+    if index>=0 {
+        idx.path(g,idx.record(g,index),target)
+    } else {
+        // Insertion preserves the existing ID order. The first differing ID
+        // is the newly generated item, even for duplicate attributes.
+        let old = idx.group(data(s),group)
+        var start = f.GROUP+f.word(g,136)
+        for j in 0..f.word(old,140) {
+            if !f.same(g[start+4..start+20],old[start+4..start+20]) { break }
+            start += f.word(g,start)
+        }
+        idx.path(g,g[start..start+20],target)
+    }
+    return commit(s,n,group,s.keys[group])
+}
+fn erase(s: *Vault, ref: idx.Find) -> *const u8 {
+    let error = check(s,ref.group)
+    if error!=null { return error }
+    mem_copy_bytes(s.draft.ptr,s.snapshot.ptr,s.used)
+    let n = v.erase(s.draft[..s.used],ref.group,ref.index,s.keys[ref.group])
+    return commit(s,n,ref.group,s.keys[ref.group])
+}

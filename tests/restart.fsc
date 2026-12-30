@@ -1,0 +1,26 @@
+// Each dbus-run-session creates an independent bus, provider and clients.
+// Only the encrypted snapshot in the private home crosses this boundary.
+import std.process
+import std.env
+import std.fs
+import std.testing
+
+fn run(argv: []const *const u8) -> bool {
+    let opts = ProcOpts { stdin_mode:PROC_STDIO_NULL }
+    let child = proc_spawn(argv,&opts)
+    if child==null { return false }
+    var status: ProcStatus
+    return proc_wait(child,&status)==0 && status.exited && status.exit_code==0
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_KEYRING_TEST") || env_has("DBUS_SESSION_BUS_ADDRESS") ||
+       !fs_exists("/suite/harness") || env_has("DISPLAY") { return 2 }
+    let command: *const u8 = "/usr/bin/dbus-run-session"
+    let create = [command,"--","/suite/harness","native","setup","store","verify"]
+    let reopen = [command,"--","/suite/harness","native","locked","unlock","verify","screen","locked","active","lookup-interactive","remove"]
+    let deleted = [command,"--","/suite/harness","native","unlock","missing"]
+    test_expect(run(create[..]),"first bus and client")
+    test_expect(run(reopen[..]),"new bus starts locked and requires unlock")
+    test_expect(run(deleted[..]),"deletion persists on third bus")
+    return test_finish()
+}

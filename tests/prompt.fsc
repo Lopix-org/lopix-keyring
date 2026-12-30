@@ -1,0 +1,39 @@
+// Test-only process. Synthetic bytes, never installed. The production
+// executable has no option to override its private prompt path.
+import keyring.channel as ch
+import keyring.format as f
+import std.env
+import std.fs
+import std.mem
+import std.os
+
+fn main() -> i64 {
+    if !env_has("LOPIX_KEYRING_TEST") || !fs_exists("/suite/isolated") || !ch.local(0) { return 2 }
+    var input: [256]u8
+    let n = ch.recv(0,&input[0],256,0x20)
+    if n<1 || n>256 { return 2 }
+    let mode = input[0]
+    if fs_exists("/tmp/hold") { os_sleep_ms(15000); return 2 }
+    if fs_exists("/tmp/dismiss") { ch.tell(0,0); return 0 }
+    var reply: [64]u8
+    reply[0] = 1
+    var pos = 5
+    if mode=='U' || mode=='P' {
+        var old: *const u8 = "example-one"
+        if fs_exists("/tmp/new") { old = "example-two" }
+        if fs_exists("/tmp/wrong") { old = "unrelated" }
+        f.put(reply[..],1,str_len(old))
+        mem_copy_bytes(&reply[pos],old,str_len(old))
+        pos += str_len(old)
+    }
+    if mode=='C' || mode=='P' {
+        var next: *const u8 = "example-one"
+        if mode=='P' { next = "example-two" }
+        f.put(reply[..],pos,str_len(next))
+        mem_copy_bytes(&reply[pos+4],next,str_len(next))
+        pos += str_len(next)
+    }
+    pos += 4
+    if ch.send(0,&reply[0],pos as u64,0x4000)!=pos { return 3 }
+    return 0
+}

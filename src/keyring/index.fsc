@@ -1,0 +1,201 @@
+// Public metadata is untrusted, even when it describes a locked collection.
+// Borrow slices from a single message or snapshot. No slice survives a commit.
+import std.mem
+import keyring.format as f
+import keyring.wire as w
+import lopix.service.bus as sd
+
+const GROUP_PREFIX = "/org/freedesktop/secrets/collection/c"
+const ALIAS_PREFIX = "/org/freedesktop/secrets/aliases/"
+const LIMIT = "org.freedesktop.DBus.Error.LimitsExceeded"
+const LOCKED = "org.freedesktop.Secret.Error.IsLocked"
+const FAILED = "org.freedesktop.DBus.Error.Failed"
+const DAMAGED = "org.lopix.Keyring1.Error.Corrupt"
+const UNCERTAIN = "org.lopix.Keyring1.Error.Uncertain"
+const DENIED = "org.freedesktop.DBus.Error.AccessDenied"
+const EXT = "org.lopix.Keyring1"
+const PROMPT = "org.freedesktop.Secret.Prompt"
+const MAX_PATH = 128
+const MAX_LOOKUPS = 64
+struct Path { bytes: [MAX_PATH]u8 }
+struct Find { group: i64, index: i64 }
+struct Pair { name: []const u8, value: []const u8 }
+struct Attrs { count: i64, pairs: [64]Pair }
+struct Metadata { label: []const u8, created: u64, modified: u64, attrs: Attrs }
+extern "libc.so.6" fn time(now: *i64) -> i64
+fn now() -> u64 {
+    let t = time(null)
+    if t < 0 { return 0 }
+    return t as u64
+}
+fn string(s: *const u8) -> []const u8 { return s[0..str_len(s)] }
+fn text(r: *void, value: []const u8) -> bool {
+    var buf: [f.MAX_META+1]u8
+    if value.len > f.MAX_META { return false }
+    mem_copy_bytes(&buf[0],value.ptr,value.len)
+    buf[value.len] = 0
+    return w.put(r,'s',&buf[0])
+}
+fn append(b: []u8, at: *i64, data: []const u8) -> bool {
+    if data.len+4 > b.len-*at { return false }
+    f.put(b,*at,data.len)
+    *at += 4
+    if data.len>0 { mem_copy_bytes(&b[*at],data.ptr,data.len) }
+    *at += data.len
+    return true
+}
+fn count(b: []const u8) -> i64 {
+    if b.len==0 { return 0 }
+    return f.word(b,36)
+}
+fn group(b: []const u8, idx: i64) -> []const u8 {
+    let pos = f.offset(b,idx)
+    return b[pos..pos+f.word(b,pos)]
+}
+fn record(g: []const u8, idx: i64) -> []const u8 {
+    let pos = f.item(g,idx)
+    return g[pos..pos+f.word(g,pos)]
+}
+fn label(g: []const u8) -> []const u8 {
+    return g[f.GROUP+4..f.GROUP+4+f.word(g,f.GROUP)]
+}
+fn alias(b: []const u8, name: []const u8) -> i64 {
+    if name.len==0 || name.len>255 { return -1 }
+    for i in 0..count(b) {
+        let g = group(b,i)
+        var start = f.GROUP+4+label(g).len
+        let n = f.word(g,start)
+        start += 4
+        for j in 0..n {
+            var entry: []const u8
+            if !f.string(g,&start,&entry) { return -1 }
+            if f.same(name,entry) { return i }
+        }
+    }
+    return -1
+}
+fn hex(out: []u8, at: i64, id: []const u8) {
+    for i in 0..16 {
+        out[at+i*2] = "0123456789abcdef"[id[i]>>4]
+        out[at+i*2+1] = "0123456789abcdef"[id[i]&15]
+    }
+    out[at+32] = 0
+}
+fn path(g: []const u8, rec: []const u8, out: *Path) -> *const u8 {
+    let n = str_len(GROUP_PREFIX)
+    mem_copy_bytes(&out.bytes[0],GROUP_PREFIX,n)
+    hex(out.bytes[..],n,g[4..20])
+    if rec.len>0 {
+        out.bytes[n+32] = '/'
+        out.bytes[n+33] = 'i'
+        hex(out.bytes[..],n+34,rec[4..20])
+    }
+    return &out.bytes[0]
+}
+fn collection(g: []const u8, out: *Path) -> *const u8 { return path(g,""[..],out) }
+fn locate(b: []const u8, name: *const u8) -> Find {
+    let result = Find { group:-1,index:-1 }
+    let s = string(name)
+    let prefix = ALIAS_PREFIX[..]
+    if s.len>prefix.len && f.same(s[..prefix.len],prefix) {
+        return Find { group:alias(b,s[prefix.len..]),index:-1 }
+    }
+    let n = str_len(GROUP_PREFIX)+32
+    if s.len!=n && s.len!=n+34 { return result }
+    var p: Path
+    for i in 0..count(b) {
+        let g = group(b,i)
+        if mem_cmp_bytes(collection(g,&p),s.ptr,n)!=0 { continue }
+        if s.len==n { return Find { group:i,index:-1 } }
+        var start = f.GROUP+f.word(g,136)
+        for j in 0..f.word(g,140) {
+            if str_equal(name,path(g,g[start..start+20],&p)) { return Find {group:i,index:j} }
+            start += f.word(g,start)
+        }
+        return result
+    }
+    return result
+}
+// Read exact validated metadata, sorted by key. Do not assume NUL termination.
+fn decode(r: []const u8, meta: *Metadata) -> bool {
+    var pos = f.ITEM
+    if !f.string(r,&pos,&meta.label) { return false }
+    mem_copy_bytes(&meta.created as *u8,&r[pos],8)
+    mem_copy_bytes(&meta.modified as *u8,&r[pos+8],8)
+    meta.attrs.count = f.word(r,pos+16)
+    pos += 20
+    for i in 0..meta.attrs.count {
+        let pair = &meta.attrs.pairs[i]
+        if !f.string(r,&pos,&pair.name) || !f.string(r,&pos,&pair.value) { return false }
+    }
+    return true
+}
+fn encode(b: []u8, meta: *const Metadata) -> i64 {
+    var pos = 0
+    if !append(b,&pos,meta.label) || b.len-pos<20 { return -1 }
+    mem_copy_bytes(&b[pos],&meta.created as *const u8,8)
+    mem_copy_bytes(&b[pos+8],&meta.modified as *const u8,8)
+    f.put(b,pos+16,meta.attrs.count)
+    pos += 20
+    for i in 0..meta.attrs.count {
+        let pair = &meta.attrs.pairs[i]
+        if !append(b,&pos,pair.name) || !append(b,&pos,pair.value) { return -1 }
+    }
+    return pos
+}
+fn matches(all: *const Attrs, subset: *const Attrs) -> bool {
+    var j = 0
+    for i in 0..subset.count {
+        let want = &subset.pairs[i]
+        while j<all.count && f.before(all.pairs[j].name,want.name) { j += 1 }
+        if j==all.count || !f.same(all.pairs[j].name,want.name) || !f.same(all.pairs[j].value,want.value) { return false }
+        j += 1
+    }
+    return true
+}
+fn read_attrs(m: *void, attrs: *Attrs) -> bool {
+    attrs.count = 0
+    var total = 0
+    if !w.enter(m,'a',"{ss}") { return false }
+    loop {
+        let rc = sd.sd_bus_message_enter_container(m,'e',"ss")
+        if rc==0 { return w.leave(m) }
+        var name: *const u8
+        var value: *const u8
+        if rc<0 || attrs.count==64 || !w.read(m,'s',&name) || !w.read(m,'s',&value) || !w.leave(m) { return false }
+        let pair = Pair { name:string(name),value:string(value) }
+        total += 8+pair.name.len+pair.value.len
+        if pair.name.len==0 || total>f.MAX_META { return false }
+        var j = attrs.count
+        while j>0 && f.before(pair.name,attrs.pairs[j-1].name) {
+            attrs.pairs[j] = attrs.pairs[j-1]
+            j -= 1
+        }
+        if j>0 && f.same(pair.name,attrs.pairs[j-1].name) { return false }
+        attrs.pairs[j] = pair
+        attrs.count += 1
+    }
+}
+fn properties(m: *void, meta: *Metadata, is_group: bool) -> bool {
+    var has_label: bool
+    var has_attributes: bool
+    var expected: *const u8 = "org.freedesktop.Secret.Item.Label"
+    if is_group { expected = "org.freedesktop.Secret.Collection.Label" }
+    if !w.enter(m,'a',"{sv}") { return false }
+    loop {
+        let rc = sd.sd_bus_message_enter_container(m,'e',"sv")
+        if rc==0 { return has_label && (is_group || has_attributes) && w.leave(m) }
+        var name: *const u8
+        if rc<0 || !w.read(m,'s',&name) { return false }
+        if !has_label && str_equal(name,expected) {
+            var value: *const u8
+            if !w.enter(m,'v',"s") || !w.read(m,'s',&value) { return false }
+            meta.label = string(value)
+            has_label = true
+        } else if !is_group && !has_attributes && str_equal(name,"org.freedesktop.Secret.Item.Attributes") {
+            if !w.enter(m,'v',"a{ss}") || !read_attrs(m,&meta.attrs) { return false }
+            has_attributes = true
+        } else { return false }
+        if !w.leave(m) || !w.leave(m) { return false }
+    }
+}

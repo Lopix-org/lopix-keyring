@@ -1,0 +1,252 @@
+import keyring.channel as ch
+import keyring.interfaces as xml
+import keyring.index as idx
+import keyring.objects as obj
+import keyring.store as st
+import keyring.protection as p
+import keyring.disk as d
+import keyring.format as f
+import keyring.wire as w
+import keyring.events as events
+import keyring.sessions as ss
+import keyring.prompts as prompts
+import lopix.service.bus as sd
+import std.env
+import std.os
+import std.mem
+
+struct Provider { vault: st.Vault, pool: *ss.Pool, prompt: prompts.Request, bus: *void, lost: bool }
+extern "libsystemd.so.0" fn sd_bus_flush(bus: *void) -> i32
+extern "libc.so.6" fn close_range(first: u32, last: u32, flags: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_get_unique_name(bus: *void, name: **const u8) -> i32
+
+fn owner_change(m: *void, data: *void, e: *void) -> i32 {
+    let a = data as *Provider
+    var name: *const u8
+    var old: *const u8
+    var next: *const u8
+    if !w.read(m,'s',&name) || !w.read(m,'s',&old) || !w.read(m,'s',&next) { return 0 }
+    if str_equal(name,w.SERVICE) {
+        var self: *const u8
+        if sd_bus_get_unique_name(a.bus,&self)<0 || str_equal(old,self) { a.lost = true }
+    } else if name[0]==':' && str_equal(name,old) && next[0]==0 {
+        ss.drop(a.pool,name)
+        if a.prompt.active && str_equal(&a.prompt.owner[0],name) { prompts.cancel(&a.prompt,&a.vault,null) }
+    }
+    return 0
+}
+fn request_collection(a: *Provider, m: *void, r: *void) -> *const u8 {
+    let b = st.data(&a.vault)
+    var meta: idx.Metadata
+    var alias: *const u8
+    if !idx.properties(m,&meta,true) || !w.read(m,'s',&alias) { return w.INVALID }
+    let name = idx.string(alias)
+    let index = idx.alias(b,name)
+    if index>=0 {
+        var result: idx.Path
+        if !w.path(r,idx.collection(idx.group(b,index),&result)) || !w.path(r,"/") { return idx.FAILED }
+        return null
+    }
+    // Reserve 'session' for the volatile collection. Never put it on disk.
+    if str_equal(alias,"session") { return w.UNSUPPORTED }
+    // Index zero is the login collection. An app cannot consume this slot
+    // with an unrelated alias and permanently disable first-use setup.
+    if b.len==0 && !str_equal(alias,"default") { return "org.lopix.Keyring1.Error.InteractionRequired" }
+    if !w.path(r,"/") { return idx.FAILED }
+    return prompts.queue(&a.prompt,&a.vault,m,r,'C',idx.count(b),meta.label,name)
+}
+fn locked(a: *Provider, group: i64) {
+    if a.vault.keys[group].len==0 { return }
+    p.release(&a.vault.keys[group])
+    var path: idx.Path
+    events.group_change(a.bus,idx.collection(idx.group(st.data(&a.vault),group),&path),false)
+}
+fn switch_lock(a: *Provider, m: *void, r: *void, unlock: bool) -> *const u8 {
+    if !w.enter(m,'a',"o") { return w.INVALID }
+    var targets: [idx.MAX_LOOKUPS]*const u8
+    var refs: [idx.MAX_LOOKUPS]idx.Find
+    var count = 0
+    var pending = -1
+    loop {
+        var path: *const u8
+        let rc = sd.sd_bus_message_read_basic(m,'o',&path)
+        if rc<0 { return w.INVALID }
+        if rc==0 { break }
+        if count==idx.MAX_LOOKUPS { return idx.LIMIT }
+        let ref = idx.locate(st.data(&a.vault),path)
+        if ref.group<0 { return w.NO_OBJECT }
+        if unlock && a.vault.keys[ref.group].len==0 {
+            if pending>=0 { return idx.LIMIT }
+            pending = count
+        }
+        targets[count] = path
+        refs[count] = ref
+        count += 1
+    }
+    if !w.leave(m) || !w.start(r,'a',"o") { return w.INVALID }
+    if !unlock && count>0 { prompts.cancel(&a.prompt,&a.vault,a.bus) }
+    for i in 0..count {
+        if !unlock { locked(a,refs[i].group) }
+        if i!=pending && !w.path(r,targets[i]) { return idx.FAILED }
+    }
+    if !w.end(r) { return idx.FAILED }
+    if pending>=0 {
+        let error = prompts.queue(&a.prompt,&a.vault,m,r,'U',refs[pending].group,""[..],""[..])
+        if error==null && !w.copy(a.prompt.requested.bytes[..],targets[pending]) {
+            prompts.cancel(&a.prompt,&a.vault,null)
+            return w.INVALID
+        }
+        return error
+    }
+    if !w.path(r,"/") { return idx.FAILED }
+    return null
+}
+fn endpoint(a: *Provider, m: *void, r: *void) -> *const u8 {
+    let s = &a.vault
+    let b = st.data(s)
+    let root = idx.Find { group:-1,index:-1 }
+    if w.method(m,idx.EXT,"Status","") {
+        if w.put(r,'s',st.status(s)) { return null }
+        return idx.FAILED
+    }
+    if w.method(m,idx.EXT,"Version","") {
+        let version = 1u32
+        if w.put(r,'u',&version) { return null }
+        return idx.FAILED
+    }
+    if s.damaged { return idx.DAMAGED }
+    if w.method(m,idx.EXT,"Setup","") {
+        if b.len>0 { return idx.DENIED }
+        return prompts.queue(&a.prompt,s,m,r,'C',0,"Login"[..],"default"[..])
+    }
+    if w.method(m,idx.EXT,"ChangePassword","") {
+        if b.len==0 { return w.NO_OBJECT }
+        return prompts.queue(&a.prompt,s,m,r,'P',0,""[..],""[..])
+    }
+    if w.method(m,idx.EXT,"Reset","") { return w.UNSUPPORTED }
+    if w.method(m,w.API,"OpenSession","sv") { return ss.negotiate(a.pool,m,r) }
+    if w.method(m,w.API,"CreateCollection","a{sv}s") { return request_collection(a,m,r) }
+    if w.method(m,w.API,"SearchItems","a{ss}") { return obj.search(s,m,r,-1) }
+    if w.method(m,w.API,"GetSecrets","aoo") { return obj.read(s,a.pool,root,m,r) }
+    if w.method(m,w.API,"Lock","ao") { return switch_lock(a,m,r,false) }
+    if w.method(m,w.API,"Unlock","ao") { return switch_lock(a,m,r,true) }
+    if w.method(m,w.API,"ReadAlias","s") {
+        var name: *const u8
+        if !w.read(m,'s',&name) { return w.INVALID }
+        var target: idx.Path
+        let i = idx.alias(b,idx.string(name))
+        if i<0 { if w.path(r,"/") { return null } }
+        else if w.path(r,idx.collection(idx.group(b,i),&target)) { return null }
+        return idx.FAILED
+    }
+    return obj.properties(s,root,m,r)
+}
+fn serve(a: *Provider, m: *void, r: *void) -> *const u8 {
+    let path = w.sd_bus_message_get_path(m)
+    if w.method(m,xml.API,"Introspect","") {
+        if str_equal(path,w.ROOT) { return xml.emit(r,xml.SERVICE) }
+        if a.prompt.active && str_equal(path,&a.prompt.path[0]) &&
+           str_equal(&a.prompt.owner[0],sd.sd_bus_message_get_sender(m)) { return xml.emit(r,xml.PROMPT) }
+        if ss.find(a.pool,m,path)!=null { return xml.emit(r,xml.SESSION) }
+        let objref = idx.locate(st.data(&a.vault),path)
+        if objref.index>=0 { return xml.emit(r,xml.ITEM) }
+        if objref.group>=0 { return xml.emit(r,xml.COLLECTION) }
+        return w.NO_OBJECT
+    }
+    if str_equal(path,w.ROOT) { return endpoint(a,m,r) }
+    if a.prompt.active && str_equal(path,&a.prompt.path[0]) { return prompts.invoke(&a.prompt,&a.vault,m,a.bus) }
+    if w.method(m,w.SESSION,"Close","") {
+        let slot = ss.find(a.pool,m,path)
+        if slot==null { return w.NO_SESSION }
+        ss.release(slot)
+        return null
+    }
+    let s = &a.vault
+    if s.damaged { return idx.DAMAGED }
+    let ref = idx.locate(st.data(s),path)
+    if ref.group<0 { return w.NO_OBJECT }
+    if ref.index<0 {
+        if w.method(m,w.GROUP,"CreateItem","a{sv}(oayays)b") { return obj.update(s,a.pool,a.bus,ref,m,r) }
+        if w.method(m,w.GROUP,"SearchItems","a{ss}") { return obj.search(s,m,r,ref.group) }
+    } else {
+        if w.method(m,w.ENTRY,"GetSecret","o") { return obj.read(s,a.pool,ref,m,r) }
+        if w.method(m,w.ENTRY,"Delete","") || w.method(m,w.ENTRY,"SetSecret","(oayays)") ||
+           w.method(m,w.PROPS,"Set","ssv") { return obj.update(s,a.pool,a.bus,ref,m,r) }
+    }
+    return obj.properties(s,ref,m,r)
+}
+fn handle(a: *Provider, m: *void) -> bool {
+    if w.sd_bus_message_is_method_call(m,null,null)<=0 { return true }
+    var r: *void
+    if w.sd_bus_message_sensitive(m)<0 || w.sd_bus_message_new_method_return(m,&r)<0 { return false }
+    defer sd.sd_bus_message_unref(r)
+    if w.sd_bus_message_sensitive(r)<0 { return false }
+    let error = serve(a,m,r)
+    if error==null { return w.sd_bus_send(null,r,null)>=0 }
+    let err = sd.BusError { name:error,message:"Keyring request declined" }
+    return w.sd_bus_reply_method_error(m,&err)>=0
+}
+fn lifecycle(a: *Provider) -> bool {
+    var op: u8
+    if ch.recv(0,&op,1,0x60)!=1 { return false }
+    if op=='A' { a.prompt.allowed = true }
+    else if op=='L' || op=='S' {
+        a.prompt.allowed = false
+        prompts.cancel(&a.prompt,&a.vault,a.bus)
+        if op=='L' {
+            for i in 0..idx.count(st.data(&a.vault)) { locked(a,i) }
+            ss.drop(a.pool,null)
+        }
+    } else { return false }
+    return ch.tell(0,op)
+}
+fn run(program: *const u8) -> i64 {
+    if !ch.local(0) || !env_has("DBUS_SESSION_BUS_ADDRESS") || d.getuid()==0 || !p.protect_process() { return 2 }
+    if close_range(3,~0u32,4)!=0 { return 2 } // CLOSE_RANGE_CLOEXEC
+    // Publish libc environ to std.process before spawning a prompt. Its
+    // Linux fallback reads procfs, unavailable after PR_SET_DUMPABLE=0.
+    let _ = env_unset("LD_PRELOAD")
+    var a: Provider
+    var pool = p.reserve(sizeof(ss.Pool))
+    defer p.release(&pool)
+    if pool.len==0 { return 3 }
+    a.pool = pool.ptr as *ss.Pool
+    a.prompt.program = program
+    defer st.close(&a.vault)
+    if !st.open(&a.vault) || sd.sd_bus_open_user(&a.bus)<0 { return 3 }
+    defer sd.sd_bus_close_unref(a.bus)
+    defer prompts.cancel(&a.prompt,&a.vault,null)
+    if w.sd_bus_add_match(a.bus,null,"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',path='/org/freedesktop/DBus'",owner_change,&a)<0 ||
+       w.sd_bus_request_name(a.bus,w.SERVICE,0)<=0 { return 4 }
+    if !ch.tell(0,'R') { return 5 }
+    var dispatches = 0
+    while !a.lost && !a.vault.interrupted {
+        if ch.ready(0,0) {
+            if !lifecycle(&a) { return 0 }
+            continue
+        }
+        var m: *void
+        let rc = sd.sd_bus_process(a.bus,&m)
+        if rc<0 { return 6 }
+        if m!=null {
+            defer sd.sd_bus_message_unref(m)
+            if !handle(&a,m) { return 7 }
+        }
+        dispatches += 1
+        if rc>0 && dispatches<16 { continue }
+        dispatches = 0
+        if ch.ready(0,0) || a.lost || a.vault.interrupted { continue }
+        prompts.pump(&a.prompt,&a.vault,a.bus)
+        if rc>0 { continue }
+        var fds: [3]ch.Poll
+        fds[0] = ch.Poll { fd:0,events:1 }
+        fds[1] = ch.Poll { fd:sd.sd_bus_get_fd(a.bus),events:sd.sd_bus_get_events(a.bus) as i16 }
+        var n = 2u64
+        if a.prompt.child.process!=null { fds[2] = ch.Poll { fd:a.prompt.child.fd,events:1 }; n += 1 }
+        var ms = 500i32
+        if a.vault.busy { ms = 10 }
+        if ch.poll(&fds[0],n,ms)<0 && d.__errno_location()[0]!=4 { return 8 }
+    }
+    sd_bus_flush(a.bus)
+    return 9
+}

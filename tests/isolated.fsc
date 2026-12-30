@@ -1,0 +1,8 @@
+import keyring.provider
+import std.env
+import std.fs
+
+fn main() -> i64 {
+    if !env_has("LOPIX_KEYRING_TEST") || !fs_exists("/suite/isolated") { return 2 }
+    return run("/suite/prompt")
+}

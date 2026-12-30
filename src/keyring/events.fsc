@@ -1,0 +1,52 @@
+import keyring.index as idx
+import keyring.wire as w
+import lopix.service.bus as sd
+
+extern "libsystemd.so.0" fn sd_bus_message_new_signal(bus: *void, m: **void, path: *const u8, iface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_set_destination(m: *void, recipient: *const u8) -> i32
+
+fn changed(bus: *void, path: *const u8, iface: *const u8, name: *const u8, target: *const u8) -> bool {
+    var m: *void
+    if sd_bus_message_new_signal(bus,&m,path,iface,name)<0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    return w.path(m,target) && w.sd_bus_send(bus,m,null)>=0
+}
+// Invalidate lazily. Signals never contain values or searchable attributes.
+fn invalidate(bus: *void, path: *const u8, iface: *const u8, names: []const *const u8) -> bool {
+    var m: *void
+    if sd_bus_message_new_signal(bus,&m,path,w.PROPS,"PropertiesChanged")<0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    if !w.put(m,'s',iface) || !w.start(m,'a',"{sv}") || !w.end(m) || !w.start(m,'a',"s") { return false }
+    for name in names { if !w.put(m,'s',name) { return false } }
+    return w.end(m) && w.sd_bus_send(bus,m,null)>=0
+}
+fn group_change(bus: *void, path: *const u8, created: bool) {
+    if created {
+        changed(bus,w.ROOT,w.API,"CollectionCreated",path)
+    } else {
+        changed(bus,w.ROOT,w.API,"CollectionChanged",path)
+        let names = ["Locked" as *const u8,"Modified","Label"]
+        invalidate(bus,path,w.GROUP,names[..])
+    }
+}
+fn item_change(bus: *void, group: *const u8, path: *const u8, member: *const u8) {
+    changed(bus,group,w.GROUP,member,path)
+    let names = ["Items" as *const u8,"Modified"]
+    invalidate(bus,group,w.GROUP,names[..])
+    changed(bus,w.ROOT,w.API,"CollectionChanged",group)
+}
+fn completed(bus: *void, path: *const u8, owner: *const u8, list: bool, success: bool, target: *const u8) -> bool {
+    var m: *void
+    if sd_bus_message_new_signal(bus,&m,path,idx.PROMPT,"Completed")<0 { return false }
+    defer sd.sd_bus_message_unref(m)
+    let dismissed = (!success) as i32
+    if sd_bus_message_set_destination(m,owner)<0 || !w.put(m,'b',&dismissed) { return false }
+    if list {
+        if !w.start(m,'v',"ao") || !w.paths(m,target) { return false }
+    } else {
+        if !w.start(m,'v',"o") { return false }
+        if success { if !w.path(m,target) { return false } }
+        else if !w.path(m,"/") { return false }
+    }
+    return w.end(m) && w.sd_bus_send(bus,m,null)>=0
+}

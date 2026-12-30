@@ -1,0 +1,43 @@
+// Inherited, connected Unix SOCK_SEQPACKET channels only. No callback names,
+// passphrases or values in the command line, environment or user bus.
+import std.os
+import std.process
+extern "libc.so.6" fn socketpair(domain: i32, kind: i32, proto: i32, pair: *i32) -> i32
+extern "libc.so.6" fn recv(fd: i32, buf: *u8, length: u64, flags: i32) -> i64
+extern "libc.so.6" fn send(fd: i32, buf: *const u8, length: u64, flags: i32) -> i64
+extern "libc.so.6" fn getsockopt(fd: i32, level: i32, option: i32, p: *void, n: *u32) -> i32
+extern "libc.so.6" fn poll(fds: *Poll, count: u64, ms: i32) -> i32
+struct Poll { fd: i32, events: i16, revents: i16 }
+struct Child { fd: i32, process: *Process }
+fn local(fd: i32) -> bool {
+    var n = 4u32
+    var kind: i32
+    var domain: i32
+    return getsockopt(fd,1,3,&kind,&n)==0 && kind==5 && getsockopt(fd,1,39,&domain,&n)==0 && domain==1
+}
+fn tell(fd: i32, command: u8) -> bool { return send(fd,&command,1,0x4040)==1 }
+fn start(c: *Child, path: *const u8, quiet: bool) -> bool {
+    var pair: [2]i32
+    if socketpair(1,0x80005,0,&pair[0])!=0 { return false }
+    defer os_close(pair[1] as i64)
+    let argv = [path]
+    var opts = ProcOpts { stdin_mode:PROC_STDIO_FD,stdin_fd:pair[1] as i64,stdout_mode:PROC_STDIO_NULL }
+    if quiet { opts.stderr_mode = PROC_STDIO_NULL }
+    c.process = proc_spawn(argv[..],&opts)
+    if c.process==null { os_close(pair[0] as i64); return false }
+    c.fd = pair[0]
+    return true
+}
+fn stop(c: *Child) {
+    if c.process==null { return }
+    os_close(c.fd as i64)
+    c.fd = -1
+    proc_kill(c.process)
+    var status: ProcStatus
+    let _ = proc_wait(c.process,&status)
+    c.process = null
+}
+fn ready(fd: i32, ms: i32) -> bool {
+    var fdset = Poll { fd:fd,events:1 }
+    return poll(&fdset,1,ms)>0
+}

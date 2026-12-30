@@ -10,7 +10,8 @@ $(error Choose CRYPTO_ABI=3 or CRYPTO_ABI=4)
 endif
 endif
 OUT = build/crypto$(CRYPTO_ABI)-$(MEMORY)
-LIBS = build/libs-$(LOPIX_LIBS_REV)-$(CRYPTO_ABI)
+LIBS_SOURCE ?=
+LIBS = build/libs-$(LOPIX_LIBS_REV)-$(CRYPTO_ABI)$(if $(LIBS_SOURCE),-export)
 FLAGS = -O2 --memory=$(MEMORY) --mem-warnings-as-errors --mem-strict-static -Wmem-unchecked-alloc
 COMPILE = $(FICSHC) -I src -I $(LIBS)/src -I $(FICSH_ROOT) $(FLAGS)
 MODS = $(wildcard src/keyring/*.fsc)
@@ -25,17 +26,28 @@ PRIVATE = timeout 30 bwrap --die-with-parent --new-session --unshare-all --clear
  --ro-bind $(abspath $(OUT)) /suite --ro-bind $(abspath tests/data/v1.bin) /vector \
  $(CROSS) --chdir /tmp --
 
-.PHONY: all test matrix transfer pam integration
-all: $(OUT)/provider
+.PHONY: all test matrix transfer pam integration daemon persistent
+all: daemon
+daemon: $(OUT)/lopix-keyring
+ifneq ($(LIBS_SOURCE),)
+$(LIBS)/ready: $(wildcard $(LIBS_SOURCE)/src/lopix/service/*.fsc)
+endif
 $(LIBS)/ready: dependencies.lock Makefile
 	mkdir -p $(@D)
-	git -C "$(LOPIX_LIBS_REPO)" archive $(LOPIX_LIBS_REV) src tests/service/transfer.fsc LICENSE NOTICE >$(@D)/input.tar
+ifeq ($(LIBS_SOURCE),)
+	git -C "$(LOPIX_LIBS_REPO)" archive $(LOPIX_LIBS_REV) src tests/service/transfer.fsc tests/service/secrets.fsc LICENSE NOTICE >$(@D)/input.tar
 	tar -xf $(@D)/input.tar -C $(@D)
+else
+	cp -R "$(LIBS_SOURCE)/src" "$(LIBS_SOURCE)/LICENSE" "$(LIBS_SOURCE)/NOTICE" $(@D)/
+	if test -f "$(LIBS_SOURCE)/tests/service/transfer.fsc"; then mkdir -p $(@D)/tests/service; cp "$(LIBS_SOURCE)/tests/service/"*.fsc $(@D)/tests/service/; fi
+endif
 	sed -i 's/^extern "libcrypto\.so\.3"/extern "libcrypto.so.$(CRYPTO_ABI)"/' $(@D)/src/lopix/service/secret_*.fsc
 	touch $@
 $(OUT):
 	mkdir -p $@
 $(OUT)/provider: src/main.fsc $(MODS) $(LIBS)/ready | $(OUT)
+	$(COMPILE) $< -o $@
+$(OUT)/lopix-keyring: src/daemon.fsc $(MODS) $(LIBS)/ready | $(OUT)
 	$(COMPILE) $< -o $@
 $(OUT)/transfer: $(LIBS)/ready | $(OUT)
 	$(COMPILE) $(LIBS)/tests/service/transfer.fsc -o $@
@@ -50,10 +62,19 @@ pam: $(OUT)/pam_probe.so $(OUT)/pam
 	$(PRIVATE) /suite/pam
 integration: $(OUT)/provider $(OUT)/suite
 	$(PRIVATE) dbus-run-session -- /suite/suite
+.PHONY: native
+$(OUT)/native: $(LIBS)/ready | $(OUT)
+	$(COMPILE) $(LIBS)/tests/service/secrets.fsc -o $@
+BUS_PROGRAMS = $(OUT)/isolated $(OUT)/harness $(OUT)/prompt
+native: $(BUS_PROGRAMS) $(OUT)/native $(OUT)/restart
+	$(PRIVATE) dbus-run-session -- /suite/harness native setup store verify restart locked cancel unlock verify change restart locked unlock verify lock lookup-interactive remove missing store remove-item missing
+	$(PRIVATE) /suite/restart
+persistent: $(BUS_PROGRAMS)
+	$(PRIVATE) dbus-run-session -- /suite/harness stock
 .PHONY: vault benchmark abi
 benchmark: $(OUT)/vault
 	$(PRIVATE) /suite/vault benchmark
-abi: $(OUT)/provider $(OUT)/vault $(OUT)/transfer
+abi: $(OUT)/provider $(OUT)/vault $(OUT)/transfer $(OUT)/lopix-keyring
 	@for program in $^; do \
 		imports=$$(readelf -d $$program | sed -n 's/.*Shared library: \[\(libcrypto\.so\.[^]]*\|libssl\.so[^]]*\|libsodium\.so[^]]*\)\].*/\1/p'); \
 		test "$$imports" = "libcrypto.so.$(CRYPTO_ABI)" || { echo "Unexpected crypto import in $$program"; exit 1; }; \
@@ -61,7 +82,7 @@ abi: $(OUT)/provider $(OUT)/vault $(OUT)/transfer
 vault: $(OUT)/vault
 	$(PRIVATE) /suite/vault
 	ulimit -l 0 && $(PRIVATE) /suite/vault no-lock
-test: abi transfer pam integration vault
+test: abi transfer pam integration vault native persistent
 matrix:
 	$(MAKE) test MEMORY=fast CRYPTO_ABI=3
 	$(MAKE) test MEMORY=strict CRYPTO_ABI=3
