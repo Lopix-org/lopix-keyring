@@ -1,5 +1,6 @@
 import keyring.channel as ch
 import keyring.disk as d
+import keyring.format as f
 import std.process
 import std.env
 import std.fs
@@ -143,6 +144,55 @@ fn stock(c: *ch.Child) {
     test_expect(tool(read[..],empty,empty,1),"item removed")
     test_expect(tool(other[..],empty,first,0),"sibling remains readable")
 }
+const DIRECTORY = "/tmp/home/.local/share/lopix/keyring"
+fn reset() -> sec.Result {
+    var client: sec.Client
+    defer sec.release(&client)
+    if !sec.reset(&client,sec.Policy.Interactive) { return sec.Result.Failed }
+    let end = os_clock_ns()+5000000000
+    while client.result==sec.Result.Pending && os_clock_ns()<end {
+        if sec.dispatch(&client)==0 { os_sleep_ms(2) }
+    }
+    return client.result
+}
+fn archived(dir: i32, expected: []const u8) -> bool {
+    let stream = fs_dir_open(DIRECTORY)
+    if stream==null { return false }
+    defer fs_dir_close(stream)
+    var e: FsDirEntry
+    while fs_dir_next(stream,&e) {
+        if str_len(&e.name[0])==43 && mem_cmp_bytes(&e.name[0],"archive-",8)==0 &&
+           str_equal(&e.name[40],".v1") && d.matches(dir,&e.name[0],expected) { return true }
+    }
+    return false
+}
+fn recovery(c: *ch.Child) {
+    test_expect(driver("setup") && driver("store"),"initial collection before reset")
+    let dir = d.openat(-100,DIRECTORY,d.DIR,0)
+    if dir<0 { test_expect(false,"vault directory"); return }
+    defer os_close(dir as i64)
+    var buf: [4096]u8
+    let fd = d.openat(dir,d.NAME,d.FILE,0)
+    if fd<0 { test_expect(false,"snapshot"); return }
+    let n = os_read(fd as i64,&buf[0],4096)
+    os_close(fd as i64)
+    if n<=0 || !f.scan(buf[..n]) { test_expect(false,"initial snapshot"); return }
+    test_expect(touch("/tmp/dismiss") && reset()==sec.Result.Dismissed &&
+        !archived(dir,buf[..n]) && d.matches(dir,d.NAME,buf[..n]),"dismissal leaves file untouched")
+    d.unlinkat(-100,"/tmp/dismiss",0)
+    test_expect(control(c,'L') && control(c,'A') && reset()==sec.Result.Ok,"archive from locked state")
+    test_expect(archived(dir,buf[..n]) && !d.matches(dir,d.NAME,buf[..n]) && driver("missing"),
+        "verified private archive and empty replacement")
+    test_expect(stop(c) && start(c) && driver("unlock") && driver("missing"),"fresh collection reopens")
+    let bad = "truncated fixture"[..]
+    let out = d.openat(dir,d.NAME,(d.FILE|0x201) as i32,0)
+    if out<0 { test_expect(false,"malformed snapshot"); return }
+    let ok = os_write(out as i64,bad.ptr,bad.len)==bad.len
+    os_close(out as i64)
+    test_expect(ok && reset()!=sec.Result.Ok && d.matches(dir,d.NAME,bad),"stale writer cannot reset a different snapshot")
+    test_expect(stop(c) && start(c) && reset()==sec.Result.Ok && archived(dir,bad) &&
+        archived(dir,buf[..n]) && driver("missing"),"explicit recovery preserves damaged bytes and previous archive")
+}
 fn main(argc: i64, argv: **u8) -> i64 {
     if !env_has("LOPIX_KEYRING_TEST") || !env_has("DBUS_SESSION_BUS_ADDRESS") ||
         !fs_exists("/suite/isolated") || env_has("DISPLAY") { return 2 }
@@ -155,6 +205,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
             if !run(&c,argv[i]) { io_eprint("failed driver command "); io_eprintln(argv[i]); return 4 }
         }
     } else if argc==2 && str_equal(argv[1],"stock") { stock(&c) }
+    else if argc==2 && str_equal(argv[1],"recovery") { recovery(&c) }
     else { return 5 }
     test_expect(stop(&c),"daemon exits on control channel closure")
     return test_finish()

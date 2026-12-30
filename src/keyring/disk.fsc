@@ -86,8 +86,9 @@ fn current(w: *const Writer) -> bool {
         named.device_major==held.device_major && named.device_minor==held.device_minor &&
         named.ino==held.ino
 }
-// Zero is reserved for ENOENT. Empty, oversized and malformed files fail.
-fn load(w: *const Writer, buf: []u8) -> i64 {
+// Read only private regular files, including damaged bytes for an
+// explicitly confirmed archive. Zero is reserved for ENOENT.
+fn raw(w: *const Writer, buf: []u8) -> i64 {
     if !current(w) { return -1 }
     let fd = openat(w.dir,NAME,FILE,0)
     if fd < 0 {
@@ -96,14 +97,19 @@ fn load(w: *const Writer, buf: []u8) -> i64 {
     }
     defer os_close(fd as i64)
     let n = inspect(fd,false)
-    if n < f.HEADER || n > buf.len { return -1 }
+    if n <= 0 || n > buf.len { return -1 }
     var done = 0
     while done < n {
         let amount = os_read(fd as i64,&buf[done],n-done)
         if amount <= 0 { return -1 }
         done += amount
     }
-    if inspect(fd,false) != n || !f.scan(buf[..n]) { return -1 }
+    if inspect(fd,false) != n { return -1 }
+    return n
+}
+fn load(w: *const Writer, buf: []u8) -> i64 {
+    let n = raw(w,buf)
+    if n>0 && !f.scan(buf[..n]) { return -1 }
     return n
 }
 fn matches(dir: i32, name: *const u8, data: []const u8) -> bool {
@@ -168,6 +174,9 @@ fn valid_update(old: []const u8, next: []const u8, group: i64, master: []const u
 }
 fn commit(w: *Writer, old: []const u8, next: []const u8, group: i64, master: []const u8) -> Result {
     if !current(w) || !valid_update(old,next,group,master) { return Result.Failed }
+    return replace(w,old,next)
+}
+fn replace(w: *Writer, old: []const u8, next: []const u8) -> Result {
     var name: [38]u8
     if !stage(w.dir,next,name[..]) { return Result.Failed }
     var flags = 0u32
@@ -178,4 +187,26 @@ fn commit(w: *Writer, old: []const u8, next: []const u8, group: i64, master: []c
     }
     if fsync(w.dir)!=0 { close(w); return Result.Uncertain }
     return Result.Saved
+}
+
+// Archive an exact copy, with independent inode, before replacing a file.
+// An existing archive must never be overwritten. If a subsequent step
+// fails, retain the verified archive and leave the live path untouched.
+fn reset(w: *Writer, old: []const u8, next: []const u8, master: []const u8) -> Result {
+    if old.len==0 || !current(w) || !valid_update(""[..],next,0,master) ||
+       !matches(w.dir,NAME,old) { return Result.Failed }
+    // Do not reset a newer vault with an older provider.
+    if old.len>=12 && f.same(old[..8],f.MAGIC[..]) && f.word(old,8)!=1 { return Result.Failed }
+    var temp: [38]u8
+    if !stage(w.dir,old,temp[..]) { return Result.Failed }
+    var archive: [44]u8
+    mem_copy_bytes(&archive[0],"archive-",8)
+    mem_copy_bytes(&archive[8],&temp[5],32)
+    mem_copy_bytes(&archive[40],".v1",4)
+    if !current(w) || renameat2(w.dir,&temp[0],w.dir,&archive[0],1)!=0 {
+        unlinkat(w.dir,&temp[0],0)
+        return Result.Failed
+    }
+    if fsync(w.dir)!=0 || !matches(w.dir,&archive[0],old) { return Result.Failed }
+    return replace(w,old,next)
 }

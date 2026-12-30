@@ -26,7 +26,7 @@ fn main() -> i64 {
         mem_copy_bytes(&reply[pos],old,str_len(old))
         pos += str_len(old)
     }
-    if mode=='C' || mode=='P' {
+    if mode=='C' || mode=='P' || mode=='R' {
         var next: *const u8 = "example-one"
         if mode=='P' { next = "example-two" }
         f.put(reply[..],pos,str_len(next))

@@ -6,6 +6,7 @@ import keyring.index as idx
 import keyring.wire as w
 import keyring.events as events
 import keyring.store as store
+import keyring.sessions as ss
 import keyring.protection as p
 import keyring.format as f
 import keyring.vault as v
@@ -19,12 +20,12 @@ const FRAME = 9+4096*2
 struct Job {
     snapshot: []u8, used: i64, group: i64, generation: u64, mode: u8,
     meta: [528]u8, meta_len: i64, input: []u8, size: i64,
-    key: []u8, done: i32
+    key: []u8, done: i32, outcome: v.Outcome
 }
 struct Request {
     program: *const u8, group: i64, owner: [256]u8, path: [96]u8,
     allowed: bool, active: bool, invoked: bool, generation: u64, mode: u8,
-    deadline: i64, retry: i64, child: ch.Child, worker: Thread, job: Job,
+    epoch: u64, error: *const u8, deadline: i64, retry: i64, child: ch.Child, worker: Thread, job: Job,
     requested: idx.Path
 }
 fn derive(j: *Job) {
@@ -36,21 +37,21 @@ fn derive(j: *Job) {
     if k>4096 || n+k+9!=msg.len { return }
     let old = msg[5..5+n]
     let next = msg[9+n..]
-    if j.mode=='C' {
+    if j.mode=='C' || j.mode=='R' {
         if n!=0 || k==0 { return }
         j.used = v.append(j.snapshot,j.used,j.meta[..j.meta_len],next)
         if j.used<=0 { return }
         j.key = v.unlock(j.snapshot[..j.used],j.group,next)
     } else if j.mode=='P' {
-        if n==0 || k==0 || !v.change_password(j.snapshot[..j.used],j.group,old,next) { return }
+        if n==0 || k==0 || !v.change_checked(j.snapshot[..j.used],j.group,old,next,&j.outcome) { return }
         j.key = v.unlock(j.snapshot[..j.used],j.group,next)
-    } else if n>0 && k==0 { j.key = v.unlock(j.snapshot[..j.used],j.group,old) }
+    } else if n>0 && k==0 { j.key = v.unlock_checked(j.snapshot[..j.used],j.group,old,&j.outcome) }
 }
 fn finish(q: *Request, bus: *void, target: *const u8) {
     if !q.active { return }
     ch.stop(&q.child)
     if bus!=null && q.invoked {
-        events.completed(bus,&q.path[0],&q.owner[0],q.mode=='U',target!=null,target)
+        events.completed(bus,&q.path[0],&q.owner[0],q.mode=='U',target,q.error)
     }
     q.active = false
     q.invoked = false
@@ -69,17 +70,19 @@ fn cancel(q: *Request, s: *store.Vault, bus: *void) {
 fn queue(q: *Request, s: *store.Vault, m: *void, r: *void, mode: u8, group: i64,
          label: []const u8, alias: []const u8) -> *const u8 {
     if !q.allowed { return "org.lopix.Keyring1.Error.InteractionRequired" }
-    if s.damaged { return idx.DAMAGED }
+    if s.damaged && mode!='R' { return idx.DAMAGED }
     if q.active || s.busy || q.generation==~0u64 || os_clock_ns()<q.retry { return idx.LIMIT }
     if mode=='C' && (label.len>255 || alias.len>255 || group>=f.MAX_GROUPS) { return idx.LIMIT }
     if !w.copy(q.owner[..],sd.sd_bus_message_get_sender(m)) { return w.INVALID }
     q.generation += 1
     q.group = group
     q.mode = mode
+    q.error = null
+    q.epoch = s.epoch
     q.requested.bytes[0] = 0
     q.deadline = os_clock_ns()+10000000000
     q.job = Job { group:group,mode:mode,generation:q.generation }
-    if mode=='C' {
+    if mode=='C' || mode=='R' {
         var pos = 0
         if !idx.append(q.job.meta[..],&pos,label) { return w.INVALID }
         f.put(q.job.meta[..],pos,(alias.len>0) as i64)
@@ -106,35 +109,45 @@ fn invoke(q: *Request, s: *store.Vault, m: *void, bus: *void) -> *const u8 {
     if !w.read(m,'s',&window) || str_len(window)>255 { return w.INVALID }
     q.invoked = true
     q.deadline = os_clock_ns()+120000000000
-    if !q.allowed || !ch.start(&q.child,q.program,true) { finish(q,bus,null); return null }
+    if !q.allowed || !ch.start(&q.child,q.program,true) {
+        q.error = idx.OPERATION
+        finish(q,bus,null)
+        return null
+    }
     var msg: [256]u8
     msg[0] = q.mode
     var label: []const u8
-    if q.mode=='C' { label = q.job.meta[4..4+f.word(q.job.meta[..],0)] }
+    if q.mode=='C' || q.mode=='R' { label = q.job.meta[4..4+f.word(q.job.meta[..],0)] }
     else { label = idx.label(idx.group(store.data(s),q.group)) }
     if label.len>255 { label = "Keyring"[..] }
     mem_copy_bytes(&msg[1],label.ptr,label.len)
-    if ch.send(q.child.fd,&msg[0],(1+label.len) as u64,0x4040)!=1+label.len { finish(q,bus,null) }
+    if ch.send(q.child.fd,&msg[0],(1+label.len) as u64,0x4040)!=1+label.len { q.error = idx.OPERATION; finish(q,bus,null) }
     return null
 }
 fn submitted(q: *Request, s: *store.Vault) -> bool {
+    q.error = idx.OPERATION
     var msg = p.reserve(FRAME)
     if msg.len==0 { return false }
     let n = ch.recv(q.child.fd,msg.ptr,FRAME,0x60) // MSG_DONTWAIT | MSG_TRUNC
     ch.stop(&q.child)
+    if n==1 && msg[0]==0 { q.error = null }
     if n<9 || n>FRAME || msg[0]!=1 { p.release(&msg); return false }
-    mem_copy_bytes(s.draft.ptr,s.snapshot.ptr,s.used)
+    if q.epoch!=s.epoch { p.release(&msg); return false }
     q.job.snapshot = s.draft
-    q.job.used = s.used
+    if q.mode!='R' {
+        mem_copy_bytes(s.draft.ptr,s.snapshot.ptr,s.used)
+        q.job.used = s.used
+    }
     q.job.input = msg
     q.job.size = n
     q.worker = thread_spawn(derive,&q.job)
     s.busy = thread_valid(q.worker)
     if !s.busy { p.release(&q.job.input) }
+    else { q.error = null }
     return s.busy
 }
 // Called after pending bus and lifecycle events are dispatched.
-fn pump(q: *Request, s: *store.Vault, bus: *void) {
+fn pump(q: *Request, s: *store.Vault, bus: *void, pool: *ss.Pool) {
     if !q.active { return }
     if !q.allowed || os_clock_ns()>=q.deadline { cancel(q,s,bus); return }
     if !q.invoked { return }
@@ -145,10 +158,27 @@ fn pump(q: *Request, s: *store.Vault, bus: *void) {
     if @atomic_load(&q.job.done,seq_cst)==0 { return }
     let joined = thread_join(&q.worker)
     s.busy = false
-    if !joined || q.job.generation!=q.generation || q.job.key.len!=32 ||
-       (q.mode!='U' && store.commit(s,q.job.used,q.group,q.job.key)!=null) {
-        p.release(&q.job.key)
+    if !joined || q.job.generation!=q.generation || q.job.key.len!=32 || q.epoch!=s.epoch {
+        q.error = idx.OPERATION
+        if q.job.outcome==v.Outcome.Rejected { q.error = idx.REJECTED }
+        if q.job.outcome==v.Outcome.Corrupt { q.error = idx.DAMAGED }
         q.retry = os_clock_ns()+1000000000
+    } else if q.mode=='R' {
+        let old = store.data(s)
+        q.error = store.reset(s,q.job.used,q.job.key)
+        if q.error==null {
+            ss.drop(pool,null)
+            for i in 0..idx.count(old) {
+                var removed: idx.Path
+                events.changed(bus,w.ROOT,w.API,"CollectionDeleted",idx.collection(idx.group(old,i),&removed))
+            }
+        }
+    } else if q.mode!='U' {
+        q.error = store.commit(s,q.job.used,q.group,q.job.key)
+    }
+    if q.error!=null {
+        if str_equal(q.error,idx.FAILED) { q.error = idx.OPERATION }
+        p.release(&q.job.key)
         finish(q,bus,null)
         return
     }
@@ -158,7 +188,7 @@ fn pump(q: *Request, s: *store.Vault, bus: *void) {
     q.job.key = empty
     var path: idx.Path
     let target = idx.collection(idx.group(store.data(s),q.group),&path)
-    events.group_change(bus,target,q.mode=='C')
+    events.group_change(bus,target,q.mode=='C' || q.mode=='R')
     if q.requested.bytes[0]!=0 { finish(q,bus,&q.requested.bytes[0]) }
     else { finish(q,bus,target) }
 }

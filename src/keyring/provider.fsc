@@ -114,6 +114,11 @@ fn endpoint(a: *Provider, m: *void, r: *void) -> *const u8 {
         if w.put(r,'u',&version) { return null }
         return idx.FAILED
     }
+    if w.method(m,idx.EXT,"Reset","") {
+        if s.damaged && s.archived_size==0 { return idx.DAMAGED }
+        if !s.damaged && s.used==0 { return w.NO_OBJECT }
+        return prompts.queue(&a.prompt,s,m,r,'R',0,"Login"[..],"default"[..])
+    }
     if s.damaged { return idx.DAMAGED }
     if w.method(m,idx.EXT,"Setup","") {
         if b.len>0 { return idx.DENIED }
@@ -123,7 +128,6 @@ fn endpoint(a: *Provider, m: *void, r: *void) -> *const u8 {
         if b.len==0 { return w.NO_OBJECT }
         return prompts.queue(&a.prompt,s,m,r,'P',0,""[..],""[..])
     }
-    if w.method(m,idx.EXT,"Reset","") { return w.UNSUPPORTED }
     if w.method(m,w.API,"OpenSession","sv") { return ss.negotiate(a.pool,m,r) }
     if w.method(m,w.API,"CreateCollection","a{sv}s") { return request_collection(a,m,r) }
     if w.method(m,w.API,"SearchItems","a{ss}") { return obj.search(s,m,r,-1) }
@@ -247,7 +251,7 @@ fn dispatch(a: *Provider) -> i64 {
         if rc>0 && dispatches<16 { continue }
         dispatches = 0
         if ch.ready(0,0) || a.lost || a.vault.interrupted { continue }
-        prompts.pump(&a.prompt,&a.vault,a.bus)
+        prompts.pump(&a.prompt,&a.vault,a.bus,a.pool)
         if rc>0 { continue }
         var fds: [3]ch.Poll
         fds[0] = ch.Poll { fd:0,events:1 }

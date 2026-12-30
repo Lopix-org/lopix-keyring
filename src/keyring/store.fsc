@@ -16,7 +16,7 @@ import std.mem
 
 struct Vault {
     writer: d.Writer, snapshot: []u8, draft: []u8, keys: [f.MAX_GROUPS][]u8,
-    used: i64, damaged: bool, busy: bool, interrupted: bool
+    used: i64, epoch: u64, archived_size: i64, damaged: bool, busy: bool, interrupted: bool
 }
 fn data(s: *const Vault) -> []const u8 { return s.snapshot[..s.used] }
 fn lock(s: *Vault) {
@@ -91,13 +91,30 @@ fn open(s: *Vault) -> bool {
     let second = os_mmap(f.MAX_FILE)
     if second==null { return false }
     s.draft = second[0..f.MAX_FILE]
-    let n = d.load(&s.writer,s.snapshot)
-    if n<0 { s.damaged = true } else { s.used = n }
+    let n = d.raw(&s.writer,s.snapshot)
+    if n<0 { s.damaged = true }
+    else if n>0 && !f.scan(s.snapshot[..n]) {
+        s.archived_size = n
+        s.damaged = true
+    } else { s.used = n }
     return true
 }
 fn commit(s: *Vault, n: i64, i: i64, key: []const u8) -> *const u8 {
     if n<=0 || n>f.MAX_FILE || s.damaged { return idx.FAILED }
-    let result = d.commit(&s.writer,data(s),s.draft[..n],i,key)
+    return publish(s,n,d.commit(&s.writer,data(s),s.draft[..n],i,key))
+}
+fn reset(s: *Vault, n: i64, key: []const u8) -> *const u8 {
+    if n<=0 || n>f.MAX_FILE || s.interrupted { return idx.FAILED }
+    let previous = s.used+s.archived_size
+    let result = d.reset(&s.writer,s.snapshot[..previous],s.draft[..n],key)
+    if result==d.Result.Saved {
+        lock(s)
+        s.archived_size = 0
+        s.damaged = false
+    }
+    return publish(s,n,result)
+}
+fn publish(s: *Vault, n: i64, result: d.Result) -> *const u8 {
     if result==d.Result.Uncertain {
         lock(s)
         s.damaged = true
@@ -109,6 +126,7 @@ fn commit(s: *Vault, n: i64, i: i64, key: []const u8) -> *const u8 {
     s.snapshot = s.draft
     s.draft = old
     s.used = n
+    s.epoch += 1
     return null
 }
 fn status(s: *const Vault) -> *const u8 {

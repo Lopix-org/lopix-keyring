@@ -37,12 +37,19 @@ fn wrap(b: []const u8, g: []u8, password: []const u8, master: []const u8) -> boo
     wrap_aad(b,g,aad[..])
     return p.gcm(true,key,g[72..84],aad[..],master,g[84..116],g[116..132])
 }
+enum Outcome { Failed, Rejected, Corrupt, Opened }
 fn unlock(b: []const u8, index: i64, password: []const u8) -> []u8 {
+    var outcome: Outcome
+    return unlock_checked(b,index,password,&outcome)
+}
+fn unlock_checked(b: []const u8, index: i64, password: []const u8, outcome: *Outcome) -> []u8 {
+    *outcome = Outcome.Corrupt
     var empty: []u8
     if !f.scan(b) { return empty }
     let pos = f.offset(b,index)
     if pos < 0 { return empty }
     let g = b[pos..pos+f.word(b,pos)]
+    *outcome = Outcome.Failed
     var key = p.reserve(32)
     defer p.release(&key)
     if !p.password_key(password,g[40..72],key) { return empty }
@@ -51,8 +58,14 @@ fn unlock(b: []const u8, index: i64, password: []const u8) -> []u8 {
     var tag: [16]u8
     mem_copy_bytes(&tag[0],&g[116],16)
     var master = p.reserve(32)
-    if !p.gcm(false,key,g[72..84],aad[..],g[84..116],master,tag[..]) ||
-       !authentic(b,g,master) { p.release(&master) }
+    if master.len!=32 { return empty }
+    if !p.gcm(false,key,g[72..84],aad[..],g[84..116],master,tag[..]) {
+        *outcome = Outcome.Rejected
+        p.release(&master)
+    } else if !authentic(b,g,master) {
+        *outcome = Outcome.Corrupt
+        p.release(&master)
+    } else { *outcome = Outcome.Opened }
     return master
 }
 fn checked(b: []const u8, index: i64, master: []const u8) -> i64 {
@@ -93,7 +106,11 @@ fn append(b: []u8, used: i64, meta: []const u8, password: []const u8) -> i64 {
     return finish(b[..pos+n],pos,master)
 }
 fn change_password(b: []u8, index: i64, old: []const u8, next: []const u8) -> bool {
-    var master = unlock(b,index,old)
+    var outcome: Outcome
+    return change_checked(b,index,old,next,&outcome)
+}
+fn change_checked(b: []u8, index: i64, old: []const u8, next: []const u8, outcome: *Outcome) -> bool {
+    var master = unlock_checked(b,index,old,outcome)
     defer p.release(&master)
     if master.len != 32 { return false }
     let pos = f.offset(b,index)

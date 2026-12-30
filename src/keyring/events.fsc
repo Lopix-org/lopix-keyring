@@ -35,17 +35,19 @@ fn item_change(bus: *void, group: *const u8, path: *const u8, member: *const u8)
     invalidate(bus,group,w.GROUP,names[..])
     changed(bus,w.ROOT,w.API,"CollectionChanged",group)
 }
-fn completed(bus: *void, path: *const u8, owner: *const u8, list: bool, success: bool, target: *const u8) -> bool {
+fn completed(bus: *void, path: *const u8, owner: *const u8, list: bool, target: *const u8, error: *const u8) -> bool {
     var m: *void
     if sd_bus_message_new_signal(bus,&m,path,idx.PROMPT,"Completed")<0 { return false }
     defer sd.sd_bus_message_unref(m)
-    let dismissed = (!success) as i32
+    let dismissed = (target==null) as i32
     if sd_bus_message_set_destination(m,owner)<0 || !w.put(m,'b',&dismissed) { return false }
-    if list {
+    if error!=null {
+        if !w.start(m,'v',"s") || !w.put(m,'s',error) { return false }
+    } else if list {
         if !w.start(m,'v',"ao") || !w.paths(m,target) { return false }
     } else {
         if !w.start(m,'v',"o") { return false }
-        if success { if !w.path(m,target) { return false } }
+        if target!=null { if !w.path(m,target) { return false } }
         else if !w.path(m,"/") { return false }
     }
     return w.end(m) && w.sd_bus_send(bus,m,null)>=0
