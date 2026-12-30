@@ -2,6 +2,7 @@
 // private child channel. The worker gets a sealed snapshot copy and no bus,
 // file writer, session state or resident collection key.
 import keyring.channel as ch
+import keyring.dialog as dialog
 import keyring.index as idx
 import keyring.wire as w
 import keyring.events as events
@@ -26,7 +27,7 @@ struct Job {
 struct Request {
     program: *const u8, group: i64, owner: [256]u8, path: [96]u8,
     allowed: bool, active: bool, invoked: bool, generation: u64, mode: u8,
-    epoch: u64, error: *const u8, deadline: i64, retry: i64, child: ch.Child, worker: Thread, job: Job,
+    epoch: u64, error: *const u8, deadline: i64, retry: i64, child: dialog.Child, worker: Thread, job: Job,
     requested: [idx.MAX_LOOKUPS]idx.Path, count: i64,
     pending: [f.MAX_GROUPS]bool, staged: [f.MAX_GROUPS][]u8
 }
@@ -51,7 +52,7 @@ fn derive(j: *Job) {
 }
 fn finish(q: *Request, bus: *void, target: *const u8) {
     if !q.active { return }
-    ch.stop(&q.child)
+    dialog.stop(&q.child)
     if bus!=null && q.invoked {
         events.completed(bus,&q.path[0],&q.owner[0],q.mode=='U',q.requested[..q.count],target,q.error)
     }
@@ -119,7 +120,7 @@ fn invoke(q: *Request, s: *store.Vault, m: *void, bus: *void) -> *const u8 {
     return null
 }
 fn display(q: *Request, s: *store.Vault, bus: *void) {
-    if !q.allowed || !ch.start(&q.child,q.program,true) {
+    if !q.allowed || !dialog.start(&q.child,q.program) {
         q.error = idx.OPERATION
         finish(q,bus,null)
         return
@@ -138,7 +139,7 @@ fn submitted(q: *Request, s: *store.Vault) -> bool {
     var msg = p.reserve(FRAME)
     if msg.len==0 { return false }
     let n = ch.recv(q.child.fd,msg.ptr,FRAME,0x60) // MSG_DONTWAIT | MSG_TRUNC
-    ch.stop(&q.child)
+    dialog.stop(&q.child)
     if n==1 && msg[0]==0 { q.error = null }
     if n<9 || n>FRAME || msg[0]!=1 { p.release(&msg); return false }
     if q.epoch!=s.epoch { p.release(&msg); return false }

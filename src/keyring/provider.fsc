@@ -252,8 +252,7 @@ fn lifecycle(a: *Provider) -> bool {
 fn acquire(a: *Provider, program: *const u8) -> i64 {
     if !ch.local(0) || !env_has("DBUS_SESSION_BUS_ADDRESS") || d.getuid()==0 || !p.protect_process() { return 2 }
     if close_range(3,~0u32,4)!=0 { return 2 } // CLOSE_RANGE_CLOEXEC
-    // Publish libc environ to std.process before spawning a prompt. Its
-    // Linux fallback reads procfs, unavailable after PR_SET_DUMPABLE=0.
+    // The fixed-path prompt inherits the session display and bus addresses.
     let _ = env_unset("LD_PRELOAD")
     a.resident = p.reserve(sizeof(ss.Pool))
     if a.resident.len==0 { return 3 }
@@ -303,7 +302,7 @@ fn dispatch(a: *Provider) -> i64 {
         fds[0] = ch.Poll { fd:0,events:1 }
         fds[1] = ch.Poll { fd:sd.sd_bus_get_fd(a.bus),events:sd.sd_bus_get_events(a.bus) as i16 }
         var n = 2u64
-        if a.prompt.child.process!=null { fds[2] = ch.Poll { fd:a.prompt.child.fd,events:1 }; n += 1 }
+        if a.prompt.child.pid>0 { fds[2] = ch.Poll { fd:a.prompt.child.fd,events:1 }; n += 1 }
         var ms = 500i32
         if a.vault.busy { ms = 10 }
         if ch.poll(&fds[0],n,ms)<0 && d.__errno_location()[0]!=4 { return 8 }

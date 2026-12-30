@@ -7,7 +7,7 @@ compiler = "ficshc 26.3.4.1"
 build = ["GNU Make", "git", "tar", "sed", "lopix-libs (dependencies.lock)"]
 
 [runtime]
-provider = ["libc.so.6", "libsystemd.so.0 (245+)", "user D-Bus"]
+provider = ["libc.so.6 (glibc 2.34+)", "libsystemd.so.0 (245+)", "user D-Bus"]
 crypto = "OpenSSL 3.2+ with the required algorithms"
 [crypto_abi]
 3 = "libcrypto.so.3"

@@ -1,0 +1,60 @@
+// Fixed-path prompt launcher for glibc x86-64. Use libc file actions and
+// stack-owned argv. Keep private socket 0, discard output and close all
+// other descriptors before the new image runs.
+import keyring.channel as ch
+import std.os
+
+struct Child { pid: i32, fd: i32 }
+// Opaque posix_spawn_file_actions_t, 80 bytes, aligned to 8.
+struct Actions { opaque: [10]u64 }
+extern "libc.so.6" fn posix_spawn_file_actions_init(actions: *Actions) -> i32
+extern "libc.so.6" fn posix_spawn_file_actions_destroy(actions: *Actions) -> i32
+extern "libc.so.6" fn posix_spawn_file_actions_adddup2(actions: *Actions, fd: i32, target: i32) -> i32
+extern "libc.so.6" fn posix_spawn_file_actions_addopen(actions: *Actions, fd: i32, path: *const u8, flags: i32, mode: u32) -> i32
+extern "libc.so.6" fn posix_spawn_file_actions_addclosefrom_np(actions: *Actions, first: i32) -> i32
+extern "libc.so.6" fn posix_spawn(pid: *i32, path: *const u8, actions: *const Actions, attr: *const void,
+    argv: *const *const u8, envp: *const *const u8) -> i32
+extern "libc.so.6" fn dlsym(handle: *void, name: *const u8) -> *void
+extern "libc.so.6" fn kill(pid: i32, signal: i32) -> i32
+extern "libc.so.6" fn waitpid(pid: i32, status: *i32, flags: i32) -> i32
+extern "libc.so.6" fn __errno_location() -> *i32
+
+fn start(c: *Child, path: *const u8) -> bool {
+    if c.pid!=0 || path==null || path[0]!='/' { return false }
+    let env = dlsym(null,"environ") as ***const u8
+    if env==null || env[0]==null { return false }
+    var actions: Actions
+    if posix_spawn_file_actions_init(&actions)!=0 { return false }
+    defer posix_spawn_file_actions_destroy(&actions)
+    var pair: [2]i32
+    if ch.socketpair(1,0x80005,0,&pair[0])!=0 { return false }
+    defer os_close(pair[1] as i64)
+    defer { if c.pid==0 { os_close(pair[0] as i64) } }
+    if posix_spawn_file_actions_adddup2(&actions,pair[1],0)!=0 ||
+       posix_spawn_file_actions_addopen(&actions,1,"/dev/null",1,0)!=0 ||
+       posix_spawn_file_actions_adddup2(&actions,1,2)!=0 ||
+       posix_spawn_file_actions_addclosefrom_np(&actions,3)!=0 { return false }
+    let argv = [path,null as *const u8]
+    var pid: i32
+    if posix_spawn(&pid,path,&actions,null,&argv[0],env[0])!=0 || pid<=0 { return false }
+    c.pid = pid
+    c.fd = pair[0]
+    return true
+}
+fn wait(pid: i32, flags: i32) -> i32 {
+    var status: i32
+    loop {
+        let result = waitpid(pid,&status,flags)
+        if result>=0 || __errno_location()[0]!=4 { return result }
+    }
+}
+fn stop(c: *Child) {
+    if c.pid<=0 { return }
+    os_close(c.fd as i64)
+    if wait(c.pid,1)==0 {
+        kill(c.pid,9)
+        wait(c.pid,0)
+    }
+    c.pid = 0
+    c.fd = -1
+}
