@@ -18,11 +18,13 @@ extern "libc.so.6" fn __errno_location() -> *i32
 extern "libc.so.6" fn statx(fd: i32, path: *const u8, flags: i32, mask: u32, out: *Info) -> i32
 struct Info {
     mask: u32, block: u32, attributes: u64, links: u32, uid: u32, gid: u32,
-    mode: u16, pad: u16, ino: u64, size: u64, rest: [26]u64
+    mode: u16, pad: u16, ino: u64, size: u64, other: [11]u64,
+    device_major: u32, device_minor: u32, rest: [14]u64
 }
 const DIR = 0xb0000 // O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
 const FILE = 0xa0800 // O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC
 const NAME = "vault.v1"
+const LOCK = "vault.lock"
 struct Writer { dir: i32, lock: i32, ready: bool }
 enum Result { Failed, Saved, Uncertain }
 fn inspect(fd: i32, dir: bool) -> i64 {
@@ -46,7 +48,7 @@ fn acquire(w: *Writer, parent: i32, create: bool) -> bool {
     if fd < 0 { return false }
     if inspect(fd,true)<0 { os_close(fd as i64); return false }
     // The lock inode survives atomic replacements. Never unlink it.
-    let lock = openat(fd,"vault.lock",(FILE|0x42) as i32,0x180)
+    let lock = openat(fd,LOCK,(FILE|0x42) as i32,0x180)
     if lock<0 || inspect(lock,false)!=0 || flock(lock,6)!=0 {
         if lock>=0 { os_close(lock as i64) }
         os_close(fd as i64)
@@ -63,9 +65,23 @@ fn close(w: *Writer) {
     w.lock = -1
     w.dir = -1
 }
+// flock follows the open file description. If a backup restore moves
+// vault.lock aside, the old descriptor no longer serializes new writers.
+// Check the current directory entry without following a symlink.
+fn current(w: *const Writer) -> bool {
+    if !w.ready || inspect(w.dir,true)<0 { return false }
+    var held: Info
+    var named: Info
+    let fields = 0x30fu32 // type, mode, link count, uid, inode and size
+    return statx(w.lock,"",0x1000,fields,&held)==0 && (held.mask & fields)==fields &&
+        statx(w.dir,LOCK,0x100,fields,&named)==0 && (named.mask & fields)==fields &&
+        named.uid==geteuid() && named.mode==0x8180 && named.links==1 && named.size==0 &&
+        named.device_major==held.device_major && named.device_minor==held.device_minor &&
+        named.ino==held.ino
+}
 // Zero is reserved for ENOENT. Empty, oversized and malformed files fail.
 fn load(w: *const Writer, buf: []u8) -> i64 {
-    if !w.ready { return -1 }
+    if !current(w) { return -1 }
     let fd = openat(w.dir,NAME,FILE,0)
     if fd < 0 {
         if __errno_location()[0] == 2 { return 0 }
@@ -144,12 +160,12 @@ fn valid_update(old: []const u8, next: []const u8, group: i64, master: []const u
     return true
 }
 fn commit(w: *Writer, old: []const u8, next: []const u8, group: i64, master: []const u8) -> Result {
-    if !w.ready || inspect(w.dir,true)<0 || !valid_update(old,next,group,master) { return Result.Failed }
+    if !current(w) || !valid_update(old,next,group,master) { return Result.Failed }
     var name: [38]u8
     if !stage(w.dir,next,name[..]) { return Result.Failed }
     var flags = 0u32
     if old.len==0 { flags = 1 } // RENAME_NOREPLACE
-    if !matches(w.dir,NAME,old) || renameat2(w.dir,&name[0],w.dir,NAME,flags)!=0 {
+    if !matches(w.dir,NAME,old) || !current(w) || renameat2(w.dir,&name[0],w.dir,NAME,flags)!=0 {
         unlinkat(w.dir,&name[0],0)
         return Result.Failed
     }

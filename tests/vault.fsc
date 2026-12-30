@@ -193,6 +193,44 @@ fn verify(w: *d.Writer) -> bool {
     defer p.release(&k)
     return opened(file[..n],k,DATA[..])
 }
+fn writer_failures(w: *d.Writer, parent: i32) {
+    var old: [4096]u8
+    var draft: [4096]u8
+    let n = d.load(w,old[..])
+    if n<=0 { test_expect(false,"read test snapshot"); return }
+    var k = v.unlock(old[..n],0,SECOND[..])
+    defer p.release(&k)
+    mem_copy_bytes(&draft[0],&old[0],n)
+    let next = v.erase(draft[..n],0,0,k)
+    if next<=0 { test_expect(false,"prepare deletion"); return }
+    // A directory can change after acquire. Reject the old handle until
+    // the private mode and the named, locked inode are both valid again.
+    var buf: [4096]u8
+    test_expect(fchmod(w.dir,0x1ed)==0 && d.load(w,buf[..])<0,"recheck directory before loading")
+    if fchmod(w.dir,0x1c0)!=0 { test_expect(false,"restore private directory"); return }
+    var replacement: d.Writer
+    defer d.close(&replacement)
+    if d.renameat2(w.dir,"vault.lock",w.dir,"old.lock",1)!=0 ||
+       !d.acquire(&replacement,parent,false) { test_expect(false,"replacement lock"); return }
+    test_expect(d.load(w,buf[..])<0,"stale lock cannot load")
+    test_expect(d.commit(w,old[..n],draft[..next],0,k)==d.Result.Failed &&
+        d.matches(replacement.dir,d.NAME,old[..n]),"stale lock cannot publish")
+    d.close(w)
+    d.close(&replacement)
+    if !d.acquire(w,parent,false) { test_expect(false,"reacquire current lock"); return }
+    // O_PATH permits relative file operations but fails fsync. The actual
+    // rename succeeds before the sync error. No production fault switch.
+    let handle = d.openat(parent,"keyring",0x2b0000,0)
+    if handle<0 { test_expect(false,"open path-only directory"); return }
+    os_close(w.dir as i64)
+    w.dir = handle
+    test_expect(d.commit(w,old[..n],draft[..next],0,k)==d.Result.Uncertain &&
+        !w.ready && w.dir<0 && w.lock<0,"post-rename sync failure closes writer")
+    test_expect(d.commit(w,old[..n],draft[..next],0,k)==d.Result.Failed,"closed writer refuses retry")
+    test_expect(d.acquire(w,parent,false) && d.load(w,buf[..])==next &&
+        f.same(buf[..next],draft[..next]) && v.checked(buf[..next],0,k)>=0,
+        "reconciliation sees the authenticated new generation")
+}
 fn unsafe_paths(w: *d.Writer) {
     let fd = d.openat(w.dir,d.NAME,d.FILE,0)
     var buf: [4096]u8
@@ -229,6 +267,12 @@ fn main(argc: i64, argv: **u8) -> i64 {
         var draft: [512]u8
         var meta: [8]u8
         test_expect(v.append(draft[..],0,meta[..],FIRST[..])<0,"refuse new vault without mlock")
+        let fd = d.openat(-100,"/vector",d.FILE,0)
+        if fd<0 { return 3 }
+        defer os_close(fd as i64)
+        let n = os_read(fd as i64,&draft[0],512)
+        test_expect(n==443 && f.scan(draft[..n]) && refused(draft[..n],FIRST[..]),
+            "refuse existing vault unlock without mlock")
         return test_finish()
     }
     let parent = d.openat(-100,"/tmp/home",d.DIR,0)
@@ -255,6 +299,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     test_expect(change(&writer),"change password")
     d.close(&writer)
     test_expect(d.acquire(&writer,parent,false) && verify(&writer),"reopen with new password only")
+    writer_failures(&writer,parent)
     unsafe_paths(&writer)
     return test_finish()
 }
