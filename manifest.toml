@@ -1,5 +1,5 @@
 name = "lopix-keyring"
-version = "0.1.0-dev"
+version = "1.0.0-alpha.1"
 license = "MIT"
 kind = "experimental"
 platform = "x86_64-linux-gnu"
