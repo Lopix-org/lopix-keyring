@@ -8,6 +8,9 @@ Lopix Desktop starts the service and provides the prompts and settings.
 Applications on the same user bus can read unlocked items. Keep real
 passwords in your existing password manager.
 
+On Arch Linux and CachyOS it is the package `lopix-keyring`, which comes with
+Lopix Desktop. The optional `lopix-keyring-login` unlocks it at sign-in.
+
 **Using Lopix Desktop?** The [Keyring guide](docs/guide.md) covers first
 setup, locking, sign-in and what to do if you forget the passphrase.
 
