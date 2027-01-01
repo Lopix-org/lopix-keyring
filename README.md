@@ -18,7 +18,7 @@ setup, locking, sign-in and what to do if you forget the passphrase.
 
 ## Build from source
 
-Use x86-64 Linux, GNU Make, Git, tar, sed and FicshScript 26.3.4.1 with its
+Use x86-64 Linux, GNU Make, Git, tar, sed and FicshScript 26.3.4.2 with its
 matching standard library. The service needs glibc, libsystemd, a user
 D-Bus and OpenSSL 3.2 or newer. See [manifest.toml](manifest.toml) for the
 runtime and test dependencies.

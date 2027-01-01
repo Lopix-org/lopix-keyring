@@ -3,7 +3,7 @@ version = "1.0.0-alpha.4"
 license = "MIT"
 kind = "experimental"
 platform = "x86_64-linux-gnu"
-compiler = "ficshc 26.3.4.1"
+compiler = "ficshc 26.3.4.2"
 build = ["GNU Make", "git", "tar", "sed", "lopix-libs (dependencies.lock)"]
 
 [runtime]
