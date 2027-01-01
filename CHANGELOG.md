@@ -1,6 +1,6 @@
 # Lopix Keyring changes
 
-## Unreleased
+## 1.0.0-alpha.4
 
 There are now packages for Debian 13, Ubuntu 26.04, Fedora 44 and 45, and OpenMandriva Rock and ROME, next to Arch Linux and CachyOS. Ubuntu 24.04 has an OpenSSL that is too old for it.
 
